@@ -67,6 +67,7 @@ from kiro_crew.slack.blocks import (
     dashboard_link_block,
     voice_config_modal,
 )
+from kiro_crew.slack.enterprise import validated_self_bot_id
 from kiro_crew.slack.files import (
     VOICE_MEMO_FAILED,
     VOICE_MEMO_UNAVAILABLE,
@@ -901,17 +902,51 @@ def init_socket_mode(orch: GatewayOrchestrator, seen: SeenCache) -> None:
         if _subtype == "message_deleted":
             await _handle_message_deleted(orch, event)
             return
-        if _subtype and _subtype != "file_share":
-            return
-        if _bot_id:  # pragma: no cover — socket mode callback, tested via integration
+        # A bot-authored event is admitted ONLY on a positive match of its
+        # bot_id against the slack.trusted_bot_ids allowlist (deny-by-default:
+        # an empty/unset allowlist drops every bot-authored event). The
+        # admission is carried as from_trusted_bot so _route_message lets the
+        # bot_id stand in as sender_id and handle_message suppresses error
+        # replies (echo-loop guard). Cross-bot loop prevention beyond that is
+        # the agent layer's job (envelope protocol). The gateway's OWN bot id
+        # (cached from startup auth.test) is never trusted even when listed —
+        # admitting it would make every reply re-enter this handler as fresh
+        # input, a self-reply loop. When auth.test was unavailable the self
+        # id is UNKNOWN, and an unknown self identity admits nobody (fail
+        # closed): admitting on an empty cache would let a startup auth.test
+        # hiccup re-open the self-reply loop for a misconfigured allowlist.
+        # Same posture as enterprise validation: a configured restriction
+        # plus unverifiable identity fails closed. The trust decision runs
+        # BEFORE the generic subtype filter because a bot-authored message
+        # commonly carries subtype == "bot_message": the untrusted denial
+        # must be audited (not silently subtype-dropped), and a trusted
+        # bot's bot_message must pass the subtype gate below.
+        _self_bot_id = validated_self_bot_id()
+        _is_own_bot = bool(_bot_id) and _bot_id == _self_bot_id
+        _from_trusted_bot = (
+            bool(_bot_id)
+            and bool(_self_bot_id)
+            and not _is_own_bot
+            and _bot_id in orch._cfg.slack.trusted_bot_ids
+        )
+        if _bot_id and not _from_trusted_bot:
+            if _is_own_bot and _bot_id in orch._cfg.slack.trusted_bot_ids:
+                _deny_error = "own_bot_id_never_trusted"
+            elif not _self_bot_id and _bot_id in orch._cfg.slack.trusted_bot_ids:
+                _deny_error = "trusted_bot_requires_verified_self_id"
+            else:
+                _deny_error = "untrusted_bot"
             sel().log_api_access(
                 caller=_bot_id,
                 operation="slack.message",
                 outcome="denied",
                 source="slack",
-                error="untrusted_bot",
+                error=_deny_error,
             )
             return
+        if _subtype and _subtype != "file_share":
+            if not (_from_trusted_bot and _subtype == "bot_message"):
+                return
 
         # Enterprise Grid: envelope team_id is the *bot's* workspace;
         # event["team"] may be the *sender's* workspace in shared channels.
@@ -938,7 +973,7 @@ def init_socket_mode(orch: GatewayOrchestrator, seen: SeenCache) -> None:
             event,
             seen,
             is_mention=(event_type == "app_mention"),
-            from_trusted_bot=False,
+            from_trusted_bot=_from_trusted_bot,
         )
 
     orch._socket_client.socket_mode_request_listeners.append(_on_event)  # type: ignore[arg-type]
@@ -1679,6 +1714,9 @@ async def _dispatch_queued(
                 # monitor directive on a dashboard-owned thread resolves its
                 # slot through orch.dashboard_state).
                 gateway=orch,
+                # Echo-loop guard travels with the queued turn (parity with the
+                # immediate dispatch above).
+                from_trusted_bot=bool(kwargs.get("from_trusted_bot", False)),
             )
             return
         await handle_message(
@@ -1699,6 +1737,7 @@ async def _dispatch_queued(
             task_runner=orch.task_runner,
             channel_agent=kwargs.get("agent_override"),
             user_display_name=kwargs.get("user_display_name"),
+            from_trusted_bot=bool(kwargs.get("from_trusted_bot", False)),
         )
     finally:
         # The enqueue path deferred temp-image cleanup to here so the queued
@@ -1980,13 +2019,28 @@ async def _route_message(
     # The ephemeral rejection is deferred until after activation checks so
     # users in observe/mention channels aren't spammed, but the SEL event
     # is always emitted to preserve the audit trail.
-    _user_authorized = is_allowed_user(sender_id)
+    # A trusted bot (from_trusted_bot=True) was already positively matched
+    # against the slack.trusted_bot_ids allowlist at the drop site; that
+    # allowlist IS its authorization — a bot_id is never in the owner-only
+    # user allowlist — so it is granted access equivalent to an allowed user.
+    # The audit records the decision basis so trusted-bot admissions stay
+    # traceable. EXCEPT in review-mode channels: review mode delivers the
+    # draft via an ephemeral to the sender, and chat.postEphemeral requires a
+    # human user id — a bot_id target fails, so the turn would run with an
+    # undeliverable reply. Fail closed instead (deny + audit), matching the
+    # transport-path gate that also excludes review mode.
+    _owner_authorized = is_allowed_user(sender_id)
+    _trusted_bot_admitted = (
+        from_trusted_bot and orch._cfg.channel_config(channel).activation != ACTIVATION_REVIEW
+    )
+    _user_authorized = _owner_authorized or _trusted_bot_admitted
     if _user_authorized:
         sel().log_api_access(
             caller=sender_id,
             operation="slack.message",
             outcome="allowed",
             source="slack",
+            resources="" if _owner_authorized else "trusted_bot",
         )
     else:
         logger.warning("Ignoring message from unauthorized user %s", sender_id)
@@ -1995,7 +2049,11 @@ async def _route_message(
             operation="slack.message",
             outcome="denied",
             source="slack",
-            error="unauthorized sender",
+            error=(
+                "trusted_bot_denied_in_review_channel"
+                if from_trusted_bot
+                else "unauthorized sender"
+            ),
         )
 
     # ── Message-interceptor seam (Default: PROCESS = inline, OSS-identical) ──
@@ -2470,6 +2528,7 @@ async def _route_message(
             agent_override=agent_override,
             user_display_name=_sender_display,
             image_temp_paths=list(_image_temp_paths),
+            from_trusted_bot=from_trusted_bot,
         )
         if not _queued:
             # Session object not created yet — stash on orch._pending_queue
@@ -2485,6 +2544,7 @@ async def _route_message(
                         agent_override=agent_override,
                         user_display_name=_sender_display,
                         image_temp_paths=list(_image_temp_paths),
+                        from_trusted_bot=from_trusted_bot,
                     ),
                 )
             )
@@ -2513,6 +2573,7 @@ async def _route_message(
         agent_override=agent_override,
         user_display_name=_sender_display,
         image_temp_paths=list(_image_temp_paths),
+        from_trusted_bot=from_trusted_bot,
     ):
         logger.info("Message %s queued for busy session %s", msg_ts, session_key)
         if orch.slack:
@@ -2586,6 +2647,11 @@ async def _route_message(
                 # monitor directive on a dashboard-owned thread resolves its
                 # slot through orch.dashboard_state).
                 gateway=orch,
+                # Echo-loop guard parity with native handle_message: the
+                # transport path suppresses its error reply for trusted-bot
+                # messages (a reply is itself a bot-authored event the peer
+                # admits, so replying would ping-pong).
+                from_trusted_bot=from_trusted_bot,
             )
         )
         orch._session_tasks[session_key] = t

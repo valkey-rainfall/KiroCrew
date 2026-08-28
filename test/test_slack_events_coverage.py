@@ -33,6 +33,7 @@ from kiro_crew.config.loader import (
     ACTIVATION_ALWAYS,
     ACTIVATION_OBSERVE,
     ACTIVATION_OFF,
+    ACTIVATION_REVIEW,
     ChannelConfig,
     KiroCrewConfig,
     MessagingConfig,
@@ -859,6 +860,172 @@ class TestOnEventDispatch:
         route.assert_not_called()
         assert _mock_sel.log_api_access.call_args.kwargs["error"] == "missing_team_id"
 
+    @pytest.mark.asyncio
+    async def test_bot_message_denied_when_allowlist_unset(self, _mock_sel):
+        """Empty/unset slack.trusted_bot_ids drops every bot-authored event (default)."""
+        orch = _socket_orch()
+        on_event = _install_on_event(orch, ev.SeenCache())
+        event = {"type": "message", "bot_id": "B_EVIL", "channel": "C1", "text": "hi", "team": "T1"}
+        with patch("kiro_crew.slack.events._route_message", new_callable=AsyncMock) as route:
+            await on_event(_client(), _req("events_api", {"event": event}))
+        route.assert_not_called()
+        kw = _mock_sel.log_api_access.call_args.kwargs
+        assert kw["error"] == "untrusted_bot"
+        assert kw["outcome"] == "denied"
+        assert kw["caller"] == "B_EVIL"
+
+    @pytest.mark.asyncio
+    async def test_bot_not_in_allowlist_still_denied(self, _mock_sel):
+        """Fail-closed pin: a configured allowlist admits ONLY exact members."""
+        orch = _socket_orch()
+        orch._cfg.slack.trusted_bot_ids = {"B_TRUSTED"}
+        on_event = _install_on_event(orch, ev.SeenCache())
+        event = {"type": "message", "bot_id": "B_EVIL", "channel": "C1", "text": "hi", "team": "T1"}
+        with patch("kiro_crew.slack.events._route_message", new_callable=AsyncMock) as route:
+            await on_event(_client(), _req("events_api", {"event": event}))
+        route.assert_not_called()
+        assert _mock_sel.log_api_access.call_args.kwargs["error"] == "untrusted_bot"
+
+    @pytest.mark.asyncio
+    async def test_trusted_bot_routed_with_flag(self):
+        """A bot_id in slack.trusted_bot_ids is routed with from_trusted_bot=True."""
+        orch = _socket_orch()
+        orch._cfg.slack.trusted_bot_ids = {"B_TRUSTED"}
+        on_event = _install_on_event(orch, ev.SeenCache())
+        event = {
+            "type": "message",
+            "bot_id": "B_TRUSTED",
+            "channel": "C1",
+            "text": "hi",
+            "team": "T1",
+        }
+        with patch("kiro_crew.slack.events.validated_self_bot_id", return_value="B_SELF"):
+            with patch("kiro_crew.slack.events._route_message", new_callable=AsyncMock) as route:
+                await on_event(_client(), _req("events_api", {"event": event}))
+        route.assert_awaited_once()
+        assert route.await_args.kwargs["from_trusted_bot"] is True
+
+    @pytest.mark.asyncio
+    async def test_allowlisted_peer_denied_when_self_id_unknown(self, _mock_sel):
+        """Fail-closed pin: no verified self identity (auth.test failed) trusts nobody."""
+        orch = _socket_orch()
+        orch._cfg.slack.trusted_bot_ids = {"B_TRUSTED"}
+        on_event = _install_on_event(orch, ev.SeenCache())
+        event = {
+            "type": "message",
+            "bot_id": "B_TRUSTED",
+            "channel": "C1",
+            "text": "hi",
+            "team": "T1",
+        }
+        with patch("kiro_crew.slack.events.validated_self_bot_id", return_value=""):
+            with patch("kiro_crew.slack.events._route_message", new_callable=AsyncMock) as route:
+                await on_event(_client(), _req("events_api", {"event": event}))
+        route.assert_not_called()
+        kw = _mock_sel.log_api_access.call_args.kwargs
+        assert kw["outcome"] == "denied"
+        assert kw["error"] == "trusted_bot_requires_verified_self_id"
+
+    @pytest.mark.asyncio
+    async def test_trusted_bot_message_subtype_routed(self):
+        """subtype=bot_message (the standard bot-authored shape) passes for a trusted bot."""
+        orch = _socket_orch()
+        orch._cfg.slack.trusted_bot_ids = {"B_TRUSTED"}
+        on_event = _install_on_event(orch, ev.SeenCache())
+        event = {
+            "type": "message",
+            "bot_id": "B_TRUSTED",
+            "subtype": "bot_message",
+            "channel": "C1",
+            "text": "hi",
+            "team": "T1",
+        }
+        with patch("kiro_crew.slack.events.validated_self_bot_id", return_value="B_SELF"):
+            with patch("kiro_crew.slack.events._route_message", new_callable=AsyncMock) as route:
+                await on_event(_client(), _req("events_api", {"event": event}))
+        route.assert_awaited_once()
+        assert route.await_args.kwargs["from_trusted_bot"] is True
+
+    @pytest.mark.asyncio
+    async def test_untrusted_bot_message_subtype_denied_with_audit(self, _mock_sel):
+        """subtype=bot_message from an untrusted bot is audit-denied, not silently dropped."""
+        orch = _socket_orch()
+        orch._cfg.slack.trusted_bot_ids = {"B_TRUSTED"}
+        on_event = _install_on_event(orch, ev.SeenCache())
+        event = {
+            "type": "message",
+            "bot_id": "B_EVIL",
+            "subtype": "bot_message",
+            "channel": "C1",
+            "text": "hi",
+            "team": "T1",
+        }
+        with patch("kiro_crew.slack.events._route_message", new_callable=AsyncMock) as route:
+            await on_event(_client(), _req("events_api", {"event": event}))
+        route.assert_not_called()
+        kw = _mock_sel.log_api_access.call_args.kwargs
+        assert kw["error"] == "untrusted_bot"
+        assert kw["outcome"] == "denied"
+
+    @pytest.mark.asyncio
+    async def test_own_bot_id_never_trusted_even_when_listed(self, _mock_sel):
+        """Self-reply loop guard: the gateway's own bot id is denied even if allowlisted."""
+        orch = _socket_orch()
+        orch._cfg.slack.trusted_bot_ids = {"B_SELF"}
+        on_event = _install_on_event(orch, ev.SeenCache())
+        event = {"type": "message", "bot_id": "B_SELF", "channel": "C1", "text": "hi", "team": "T1"}
+        with patch("kiro_crew.slack.events.validated_self_bot_id", return_value="B_SELF"):
+            with patch("kiro_crew.slack.events._route_message", new_callable=AsyncMock) as route:
+                await on_event(_client(), _req("events_api", {"event": event}))
+        route.assert_not_called()
+        kw = _mock_sel.log_api_access.call_args.kwargs
+        assert kw["outcome"] == "denied"
+        assert kw["error"] == "own_bot_id_never_trusted"
+
+    @pytest.mark.asyncio
+    async def test_peer_bot_still_trusted_when_self_id_known(self):
+        """The self-id guard does not block a legitimate peer bot."""
+        orch = _socket_orch()
+        orch._cfg.slack.trusted_bot_ids = {"B_PEER"}
+        on_event = _install_on_event(orch, ev.SeenCache())
+        event = {"type": "message", "bot_id": "B_PEER", "channel": "C1", "text": "hi", "team": "T1"}
+        with patch("kiro_crew.slack.events.validated_self_bot_id", return_value="B_SELF"):
+            with patch("kiro_crew.slack.events._route_message", new_callable=AsyncMock) as route:
+                await on_event(_client(), _req("events_api", {"event": event}))
+        route.assert_awaited_once()
+        assert route.await_args.kwargs["from_trusted_bot"] is True
+
+    @pytest.mark.asyncio
+    async def test_trusted_bot_other_subtype_still_dropped(self):
+        """Trust does not exempt non-bot_message subtypes from the subtype gate."""
+        orch = _socket_orch()
+        orch._cfg.slack.trusted_bot_ids = {"B_TRUSTED"}
+        on_event = _install_on_event(orch, ev.SeenCache())
+        event = {
+            "type": "message",
+            "bot_id": "B_TRUSTED",
+            "subtype": "message_changed",
+            "channel": "C1",
+            "text": "hi",
+            "team": "T1",
+        }
+        with patch("kiro_crew.slack.events.validated_self_bot_id", return_value="B_SELF"):
+            with patch("kiro_crew.slack.events._route_message", new_callable=AsyncMock) as route:
+                await on_event(_client(), _req("events_api", {"event": event}))
+        route.assert_not_called()
+
+    @pytest.mark.asyncio
+    async def test_human_message_routed_without_trusted_flag(self):
+        """A human-authored event never carries from_trusted_bot=True."""
+        orch = _socket_orch()
+        orch._cfg.slack.trusted_bot_ids = {"B_TRUSTED"}
+        on_event = _install_on_event(orch, ev.SeenCache())
+        event = {"type": "message", "user": "U1", "channel": "C1", "text": "hi", "team": "T1"}
+        with patch("kiro_crew.slack.events._route_message", new_callable=AsyncMock) as route:
+            await on_event(_client(), _req("events_api", {"event": event}))
+        route.assert_awaited_once()
+        assert route.await_args.kwargs["from_trusted_bot"] is False
+
 
 # ---------------------------------------------------------------------------
 # _handle_slash dispatcher
@@ -1614,6 +1781,67 @@ class TestRouteMessageGuards:
                 await ev._route_message(orch, _event(), ev.SeenCache())
         hm.assert_not_called()
         assert "not authorized" in orch.slack.post_ephemeral.await_args[0][2]
+
+    @pytest.mark.asyncio
+    async def test_trusted_bot_is_authorized_and_processed(self, _mock_sel):
+        """from_trusted_bot=True: the bot_id stands in as sender and the message is processed."""
+        orch = _make_orch()
+        with patch("kiro_crew.slack.events.is_allowed_user", return_value=False):
+            with patch("kiro_crew.slack.events.handle_message", new_callable=AsyncMock) as hm:
+                await ev._route_message(
+                    orch,
+                    _event(user="", bot_id="B_TRUSTED"),
+                    ev.SeenCache(),
+                    from_trusted_bot=True,
+                )
+                await _drain(orch)
+        hm.assert_awaited_once()
+        assert hm.await_args[0][6] == "B_TRUSTED"  # sender_id positional
+        assert hm.await_args.kwargs["from_trusted_bot"] is True
+        orch.slack.post_ephemeral.assert_not_awaited()
+        # The admission is a permission decision: audited with its basis.
+        allowed = [
+            c.kwargs
+            for c in _mock_sel.log_api_access.call_args_list
+            if c.kwargs.get("outcome") == "allowed"
+        ]
+        assert allowed and allowed[0]["caller"] == "B_TRUSTED"
+        assert allowed[0]["resources"] == "trusted_bot"
+
+    @pytest.mark.asyncio
+    async def test_bot_without_trusted_flag_is_not_processed(self):
+        """Fail-closed pin: a bot event routed WITHOUT the flag has no sender and is dropped."""
+        orch = _make_orch()
+        with patch("kiro_crew.slack.events.is_allowed_user", return_value=False):
+            with patch("kiro_crew.slack.events.handle_message", new_callable=AsyncMock) as hm:
+                await ev._route_message(
+                    orch,
+                    _event(user="", bot_id="B_ANY"),
+                    ev.SeenCache(),
+                    from_trusted_bot=False,
+                )
+        hm.assert_not_called()
+
+    @pytest.mark.asyncio
+    async def test_trusted_bot_denied_in_review_channel(self, _mock_sel):
+        """Review mode denies trusted bots: the draft flow's ephemeral needs a human user id."""
+        orch = _make_orch(channels={"C_REV": ChannelConfig(activation=ACTIVATION_REVIEW)})
+        with patch("kiro_crew.slack.events.is_allowed_user", return_value=False):
+            with patch("kiro_crew.slack.events.handle_message", new_callable=AsyncMock) as hm:
+                await ev._route_message(
+                    orch,
+                    _event(user="", bot_id="B_TRUSTED", channel="C_REV", is_mention=True),
+                    ev.SeenCache(),
+                    is_mention=True,
+                    from_trusted_bot=True,
+                )
+        hm.assert_not_called()
+        denied = [
+            c.kwargs
+            for c in _mock_sel.log_api_access.call_args_list
+            if c.kwargs.get("outcome") == "denied"
+        ]
+        assert denied and denied[0]["error"] == "trusted_bot_denied_in_review_channel"
 
     @pytest.mark.asyncio
     async def test_ephemeral_rejection_failure_is_swallowed(self):

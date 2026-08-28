@@ -12367,6 +12367,8 @@
         "agent_identity_consent_body": "Uma ferramenta atrás do gateway AgentCore precisa que você entre. Abra a página permitida no navegador.",
         "agent_identity_consent_open": "Abrir página de login",
         "agent_identity_consent_refused": "O endereço de login não está na lista de permissões desta crew, por isso não é exibido.",
+        "agent_identity_consent_unavailable": "Não foi possível verificar um pedido de login do Gateway.",
+        "agent_identity_loading": "A carregar identidade AgentCore…",
         "agent_identity_consent_title": "Login do gateway",
         "agent_identity_hint": "Identidade AgentCore desta crew. Workload permite chegar ao gateway sem login. Login oferece só o MCP aprovado pelo gateway e exige que uma pessoa entre. Off deixa esta crew inalterada.",
         "agent_identity_name": "Nome da carga de trabalho",
@@ -12392,8 +12394,6 @@
         "agent_identity_verify": "Verificar conexão",
         "agent_identity_verifying": "Verificando…",
         "agent_identity_sync": "Sincronizar catálogo",
-        "agent_identity_syncing": "Sincronizando…",
-        "agent_identity_sync_ok": "Sincronização iniciada. Atualize em instantes para ver o novo catálogo.",
         "agent_identity_check_url": "O URL do gateway está definido",
         "agent_identity_check_extra": "O suporte ao AgentCore está instalado",
         "agent_identity_check_reachable": "A AWS vê este gateway",
@@ -12411,8 +12411,10 @@
         "agent_identity_target_status": "Status",
         "agent_identity_target_mode": "Listagem",
         "agent_identity_target_synced": "Última sincronização",
+        "agent_identity_target_actions": "Ações",
         "agent_identity_tools": "Ferramentas que o agente pode chamar",
         "agent_identity_tools_empty": "Nenhuma ferramenta listada. O catálogo pode estar desatualizado, a autenticação pode não corresponder ou esta identidade não pode chamar o gateway.",
+        "agent_identity_tools_empty_checks_ok": "As verificações passaram, mas este gateway não lista ferramentas. Adicione ou sincronize um destino e verifique novamente.",
         "agent_identity_tools_skipped_login": "A identidade de login lista as ferramentas depois que alguém entra pelo chat. Esta página não pode usar essa sessão.",
         "agent_identity_pending_auth": "Este destino está aguardando seu login.",
         "agent_identity_mismatch_authorizer": "A autenticação de entrada deste gateway não corresponde à identidade desta crew. Workload precisa de IAM; o login precisa do autorizador JWT.",
@@ -12444,7 +12446,6 @@
         "agent_identity_type_provider": "Provedor",
         "agent_identity_type_runtime": "AgentCore Runtime",
         "agent_identity_type_passthrough": "Passagem",
-        
         "gov_scope_channels": "Canais",
         "gov_scope_commands": "Comandos",
         "gov_scope_cron": "Cron",
@@ -12580,7 +12581,11 @@
           "allow_all_confirm_ack": "Entendo que todo app de terceiros que eu instalar vai poder executar o próprio código com o acesso do Kiro Crew.",
           "ineffective_label": "Salvo, mas sem efeito",
           "ineffective_description": "Esses nomes foram salvos como confiáveis, mas o Kiro Crew não os aceita, então os apps continuam bloqueados. Remova-os para limpar a lista."
-        }
+        },
+        "agent_identity_name_required": "Defina um nome de carga de trabalho antes de ativar a identidade.",
+        "agent_identity_code_not_kirocrew": "Não foi possível invocar este Gateway. Anexe bedrock-agentcore:InvokeGateway neste Gateway à função que esta crew usa. Uma função de lançamento na nuvem do Kiro Crew concede apenas Gateways kirocrew-*.",
+        "agent_identity_code_invoke_denied": "As credenciais AWS desta crew foram recusadas ao chamar o Gateway. Anexe bedrock-agentcore:InvokeGateway neste Gateway à função que esta crew usa.",
+        "agent_identity_code_proxy_unavailable": "O proxy local do Gateway não pôde iniciar. Instale o suporte AgentCore neste gateway e verifique novamente."
       },
       "shortcutsPanel": {
         "bind_chat_tab_switching_to_ctrl_digit_instead_of": "Vincular a alternância de abas de chat a Ctrl+dígito em vez de Option+dígito",

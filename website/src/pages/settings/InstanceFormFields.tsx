@@ -14,6 +14,7 @@ import { api, ApiError, type AddInstanceBody, type InstanceView } from '../../ap
 import SimpleSelect from '../../components/SimpleSelect'
 import { Btn } from '../../components/ui'
 import ErrorNotice from '../../components/ErrorNotice'
+import { createSlotDraftStore } from '../../utils/slotDraftStore'
 import { i18nT } from '../../i18n/t'
 
 /** Form-shaped mirror of an instance record: every field is a string the user typed. */
@@ -76,6 +77,196 @@ export const EMPTY_INSTANCE_FORM: InstanceFormValues = {
   remotePort: DEFAULT_REMOTE_PORT,
   ttl: DEFAULT_TTL,
   remoteBin: '',
+}
+
+/**
+ * Validate a persisted draft back into form values.
+ *
+ * Doubles as the draft store's `sanitize`, which is why it lives beside the
+ * shape rather than in the store module. Every field must be present and a
+ * string — a partial or corrupted payload is rejected WHOLE rather than merged
+ * over the defaults, because a half-restored form looks complete while silently
+ * carrying a field the user never typed. `method` is additionally constrained to
+ * the two transports, since it selects which of `sshHost` / `ssmTarget` the
+ * submit gate requires.
+ */
+export function instanceFormValuesFrom(raw: unknown): InstanceFormValues | null {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null
+  const src = raw as Record<string, unknown>
+  const out = {} as Record<keyof InstanceFormValues, string>
+  for (const key of Object.keys(EMPTY_INSTANCE_FORM) as (keyof InstanceFormValues)[]) {
+    const value = src[key]
+    if (typeof value !== 'string') return null
+    out[key] = value
+  }
+  if (out.method !== 'ssh' && out.method !== 'ssm') return null
+  return out as unknown as InstanceFormValues
+}
+
+/**
+ * Session-scoped stash for the Add-remote-crew form's typed values.
+ *
+ * `ErrorNotice`'s `askAgent` hand-off navigates to the chat, unmounting whatever
+ * rendered the banner — and a rejected ADD means the crew was NOT persisted, so
+ * the fields the user typed exist nowhere else. The form writes them here in the
+ * hand-off's pre-navigation window and reads them back on its next mount, which
+ * is what makes the button safe to offer on a form at all.
+ *
+ * A thin `createSlotDraftStore` instance rather than its own skeleton: that
+ * factory already owns load → sanitize → quota-safe persist, and a second
+ * spelling of the same thing is a spelling that drifts. One fixed slot, since
+ * there is exactly one Add form.
+ *
+ * **No TTL, deliberately.** sessionStorage already scopes the draft to the tab,
+ * which is the honest lifetime: the draft dies when the work does. A time bound
+ * on top of that only adds a way to lose the fields *while the user is still in
+ * the very agent conversation the hand-off opened.* Retirement is by success
+ * ({@link clearInstanceFormDraft}) or by closing the tab.
+ */
+const ADD_FORM_SLOT = 'add'
+
+const draftStore = createSlotDraftStore<InstanceFormValues>({
+  key: 'kirocrew_instance_form_draft',
+  storage: 'session',
+  sanitize: instanceFormValuesFrom,
+})
+
+/** Whether the form holds nothing worth keeping. Compared against the defaults,
+ *  not against emptiness: `method` and `remotePort` ship with values, so a
+ *  never-touched form is not all-blank. */
+export function isBlankInstanceForm(values: InstanceFormValues): boolean {
+  return (Object.keys(EMPTY_INSTANCE_FORM) as (keyof InstanceFormValues)[]).every(
+    key => values[key] === EMPTY_INSTANCE_FORM[key],
+  )
+}
+
+/**
+ * Stash the typed add-form values so the hand-off's navigation does not cost the
+ * user nine fields, returning whether they are actually recoverable.
+ *
+ * The verdict comes from the write itself: `save` reports whether the value
+ * reached storage. A read-back comparison would re-derive the same answer in a
+ * second spelling that has to be kept in sync with the form's shape, and a
+ * refused write is precisely the case where the OLD draft is still sitting in
+ * storage — so "something is stored" was never the question.
+ */
+export function stashInstanceFormDraft(values: InstanceFormValues): boolean {
+  const drafts = draftStore.load()
+  draftStore.set(drafts, ADD_FORM_SLOT, values)
+  // `set` drops a payload its sanitizer rejects, and an accepted write of nothing
+  // is not a stash: the draft must be present for the caller to have saved it.
+  if (!drafts[ADD_FORM_SLOT]) return false
+  return draftStore.save(drafts)
+}
+
+/** The stashed draft, or null. Non-destructive: StrictMode mounts twice, and a
+ *  consume-on-read would let the first mount eat what the second one shows. */
+export function peekInstanceFormDraft(): InstanceFormValues | null {
+  return draftStore.load()[ADD_FORM_SLOT] ?? null
+}
+
+/** Retire the draft after a successful add, so the next add opens empty. */
+export function clearInstanceFormDraft(): void {
+  const drafts = draftStore.load()
+  delete drafts[ADD_FORM_SLOT]
+  draftStore.save(drafts)
+}
+
+/**
+ * The same store, keyed by crew, for an unsaved EDIT of an existing crew.
+ *
+ * The edit draft is already hoisted out of the form into the panel, with the
+ * stated reason that "a guard can only refuse the exits it knows about" — but
+ * panel state only survives the FORM unmounting, not the PANEL unmounting, and
+ * the hand-off navigation does the latter. Persisting is the same answer one
+ * level up: it covers the hand-off, a sidebar click and the back button without
+ * a third guard.
+ *
+ * Only `values` is stored. A draft's `baseline` is the server record it was
+ * seeded from, which the crew list supplies again on remount — persisting a copy
+ * would just be a second, staler source for the same thing.
+ */
+function editSlot(id: string): string {
+  return `edit:${id}`
+}
+
+/** Companion slot: the record the edit was opened on. See `stashInstanceEditBaseline`. */
+function baseSlot(id: string): string {
+  return `edit-base:${id}`
+}
+
+/** Stash an unsaved edit, returning whether it is actually recoverable. */
+export function stashInstanceEditDraft(id: string, values: InstanceFormValues): boolean {
+  const drafts = draftStore.load()
+  draftStore.set(drafts, editSlot(id), values)
+  if (!drafts[editSlot(id)]) return false
+  return draftStore.save(drafts)
+}
+
+/**
+ * Stash the record the edit was OPENED on, as its form values.
+ *
+ * Separate from the draft because it answers a different question, and getting it
+ * wrong is a data-loss bug rather than an inconvenience: the form measures
+ * "changed" against this snapshot, so restoring with the LIVE record instead
+ * would read a concurrent change someone else made during the hand-off as the
+ * user's own edit and overwrite it with a field the user never touched. Written
+ * once when the edit opens, never on a keystroke.
+ *
+ * Stored as values rather than the whole record because that is all any consumer
+ * reads — every one of them goes through {@link instanceFormFromView} — so a
+ * fuller copy would only be a staler second source for the same fields.
+ */
+export function stashInstanceEditBaseline(id: string, values: InstanceFormValues): boolean {
+  const drafts = draftStore.load()
+  draftStore.set(drafts, baseSlot(id), values)
+  if (!drafts[baseSlot(id)]) return false
+  return draftStore.save(drafts)
+}
+
+/** The stashed edit for this crew, or null. Non-destructive, like the add form's. */
+export function peekInstanceEditDraft(id: string): InstanceFormValues | null {
+  return draftStore.load()[editSlot(id)] ?? null
+}
+
+/** The stashed open-on record for this crew's edit, or null. */
+export function peekInstanceEditBaseline(id: string): InstanceFormValues | null {
+  return draftStore.load()[baseSlot(id)] ?? null
+}
+
+/**
+ * Project form values back onto a record, so a restored draft can carry the
+ * baseline it was opened on rather than the live poll's copy.
+ *
+ * Only the fields {@link instanceFormFromView} reads are replaced; the rest of the
+ * record (id, status, warm state) is never measured against and is correct as of
+ * now, so taking it from the live record is right, not a compromise.
+ */
+export function instanceViewWithFormValues(
+  inst: InstanceView,
+  values: InstanceFormValues,
+): InstanceView {
+  return {
+    ...inst,
+    name: values.name,
+    connection_method: values.method,
+    ssh_host: values.sshHost,
+    ssm_target: values.ssmTarget,
+    aws_profile: values.awsProfile,
+    aws_region: values.awsRegion,
+    ssm_run_as: values.ssmRunAs,
+    remote_port: Number(values.remotePort) || Number(DEFAULT_REMOTE_PORT),
+    ttl: values.ttl,
+    remote_bin: values.remoteBin,
+  }
+}
+
+/** Retire an edit draft: the user saved it, discarded it, or the crew is gone. */
+export function clearInstanceEditDraft(id: string): void {
+  const drafts = draftStore.load()
+  delete drafts[editSlot(id)]
+  delete drafts[baseSlot(id)]
+  draftStore.save(drafts)
 }
 
 /** Seed the form from an existing crew, so editing starts from what is stored. */

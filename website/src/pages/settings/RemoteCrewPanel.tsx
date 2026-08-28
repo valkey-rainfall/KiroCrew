@@ -57,13 +57,26 @@ import {
   DropdownMenuSeparator,
 } from '../../components/ui/dropdown-menu'
 import ErrorNotice from '../../components/ErrorNotice'
+import AskAgentButton from '../../components/AskAgentButton'
+import type { ErrorReport } from '../../utils/errorReport'
+import { reportInstanceFailure } from '../../utils/instanceFailureReport'
 import { readPersistedString, usePersistedString } from '../../hooks/usePersistedString'
 import { copyToClipboard } from '../../utils/clipboard'
 import { useAppDispatch } from '../../store'
 import { removeWarm } from '../../store/instancesSlice'
 import { i18nT } from '../../i18n/t'
 import { AddInstanceForm, StatusBadge } from './InstancesPanel'
-import { EditInstanceForm, instanceFormFromView, type InstanceDraft } from './InstanceFormFields'
+import {
+  EditInstanceForm,
+  instanceFormFromView,
+  stashInstanceEditDraft,
+  peekInstanceEditDraft,
+  stashInstanceEditBaseline,
+  peekInstanceEditBaseline,
+  instanceViewWithFormValues,
+  clearInstanceEditDraft,
+  type InstanceDraft,
+} from './InstanceFormFields'
 
 
 /** A launch job the user is still waiting on (not yet a switchable crew). */
@@ -687,6 +700,11 @@ export function RemoteCrewPanel() {
   const [deletingTags, setDeletingTags] = useState<Set<string>>(new Set())
   const [actionErr, setActionErr] = useState<string | null>(null)
   const [diagNote, setDiagNote] = useState<string | null>(null)
+  // The diagnosis note's own report, so the hand-off carries the ladder's verdict
+  // code and probe chain rather than the `id: reason` string on screen. Held as an
+  // object because message text is not an identity: two crews unreachable the same
+  // way produce byte-identical prose.
+  const [diagReport, setDiagReport] = useState<ErrorReport | null>(null)
   const [restartPending, setRestartPending] = useState(false)
 
   const errMsg = useCallback(
@@ -814,6 +832,39 @@ export function RemoteCrewPanel() {
     setEditBlockedId(prev => (prev !== null && !live.has(prev) ? null : prev))
   }, [instances, instancesQuery.isSuccess, editingId])
 
+  // Restore an unsaved edit the hand-off's navigation unmounted, and re-open its
+  // form: a stored draft nobody re-mounts is the same loss with an extra step.
+  // Runs once the crew list has arrived, because the draft's baseline is the
+  // server record and only that list supplies it. Guarded on `restoredEdit` and on
+  // the draft already being live so the user's own Cancel is not undone on the
+  // next poll — clearing storage happens there, but this effect re-runs on every
+  // `instances` change and would otherwise race it.
+  const [restoredEdit, setRestoredEdit] = useState(false)
+  useEffect(() => {
+    if (!instancesQuery.isSuccess || restoredEdit) return
+    setRestoredEdit(true)
+    for (const inst of instances) {
+      const values = peekInstanceEditDraft(inst.id)
+      if (!values) continue
+      // The stored open-on record, NOT the live one. Falling back to the live
+      // record would make an unrelated concurrent change look like the user's own
+      // edit; a draft with no baseline beside it cannot be measured honestly, so
+      // it is dropped rather than restored against the wrong snapshot.
+      const base = peekInstanceEditBaseline(inst.id)
+      if (!base) {
+        clearInstanceEditDraft(inst.id)
+        continue
+      }
+      setEditDraft({
+        id: inst.id,
+        draft: { values, baseline: instanceViewWithFormValues(inst, base) },
+        seq: 0,
+      })
+      setEditingId(inst.id)
+      break
+    }
+  }, [instances, instancesQuery.isSuccess, restoredEdit])
+
   // instance_id → cloud tag, from every launch job that produced an instance.
   // An SSM instance whose target matches is a cloud crew, and this is its tag.
   const cloudTagByInstanceId = useMemo(() => {
@@ -852,10 +903,23 @@ export function RemoteCrewPanel() {
   })
   const diagnoseMutation = useMutation({
     mutationFn: (id: string) => api.instanceStatus(id, true),
-    onMutate: () => { setActionErr(null); setDiagNote(null) },
+    onMutate: () => { setActionErr(null); setDiagNote(null); setDiagReport(null) },
     onSuccess: (st, id) => {
       const reason = st.diagnosis?.reason || st.error
       if (reason) setDiagNote(`${id}: ${reason}`)
+      // Journal unconditionally, healthy verdict included: the recorder's
+      // no-failure path is what clears its de-dup signature, so skipping the call
+      // on a healthy diagnose would leave the signature standing and suppress the
+      // next identical failure. It returns null when there is nothing to describe.
+      const inst = instances.find(i => i.id === id)
+      setDiagReport(reportInstanceFailure({
+        id,
+        name: inst?.name || id,
+        transport: inst?.connection_method === 'ssm' ? 'ssm' : 'ssh',
+        status: st,
+        stage: 'connect',
+        fallbackMessage: reason || '',
+      }))
     },
     onError: (e, id) => setActionErr(i18nT('pages.settings.instancesPanel.diagnose_failed', { id, error: errMsg(e, i18nT('pages.settings.instancesPanel.unknown_error')) })),
     onSettled: reloadInstances,
@@ -1049,7 +1113,12 @@ export function RemoteCrewPanel() {
         <div role="status" className="flex items-start gap-2 px-3 py-2 mb-3 text-[13px] rounded-md bg-accent/10 text-accent border border-accent/30">
           <Stethoscope size={14} className="lucide-inline mt-0.5 shrink-0" />
           <span className="flex-1 break-words">{diagNote}</span>
-          <button type="button" aria-label={i18nT('pages.settings.instancesPanel.dismiss_diagnosis')} className="shrink-0 opacity-70 hover:opacity-100" onClick={() => setDiagNote(null)}><X size={12} /></button>
+          {/* The dead end this PR exists to remove: a diagnosis names the broken
+              link and then leaves the user with nothing to do about it. No stash
+              needed — this panel's add form persists its own draft on every
+              change, so the navigation costs no typed fields. */}
+          {diagReport && <AskAgentButton report={diagReport} />}
+          <button type="button" aria-label={i18nT('pages.settings.instancesPanel.dismiss_diagnosis')} className="shrink-0 opacity-70 hover:opacity-100" onClick={() => { setDiagNote(null); setDiagReport(null) }}><X size={12} /></button>
         </div>
       )}
     </>
@@ -1130,8 +1199,12 @@ export function RemoteCrewPanel() {
                       }
                       setEditBlockedId(null)
                       // Cancel (id === null) is the user CHOOSING to discard; the draft
-                      // goes with it. Every other way the form disappears keeps it.
-                      if (id === null) setEditDraft(null)
+                      // goes with it, in storage as well as in state. Every other way
+                      // the form disappears keeps it.
+                      if (id === null) {
+                        if (editingId !== null) clearInstanceEditDraft(editingId)
+                        setEditDraft(null)
+                      }
                       setEditingId(id)
                     }}
                     editDraft={editDraft?.id === inst.id ? editDraft.draft : null}
@@ -1167,6 +1240,27 @@ export function RemoteCrewPanel() {
                           draft === null
                             ? null
                             : { id: inst.id, draft, seq: prev?.id === inst.id ? prev.seq : 0 }
+                        // Persist alongside the state, at the one place every keystroke
+                        // already passes through. Panel state survives the FORM
+                        // unmounting but not the PANEL unmounting, and the agent
+                        // hand-off does the latter — as do a sidebar click and the back
+                        // button. Storing covers all of them instead of adding a guard
+                        // per exit, which is the same reasoning that hoisted this draft
+                        // out of the form in the first place.
+                        //
+                        // The BASELINE is stored from the draft's own snapshot, never
+                        // from the live `inst`: the form measures "changed" against the
+                        // record it opened on, so restoring against the poll's newer
+                        // copy would read a concurrent edit as the user's own and
+                        // overwrite it with a field they never touched.
+                        if (draft === null) clearInstanceEditDraft(inst.id)
+                        else {
+                          stashInstanceEditDraft(inst.id, draft.values)
+                          stashInstanceEditBaseline(
+                            inst.id,
+                            instanceFormFromView(draft.baseline),
+                          )
+                        }
                         // Same values, same object: the report fires on every keystroke,
                         // and a fresh object each time would re-render for nothing.
                         return JSON.stringify(prev) === JSON.stringify(next) ? prev : next
@@ -1177,6 +1271,9 @@ export function RemoteCrewPanel() {
                     onEditSaved={updated => {
                       setEditingId(null)
                       setEditDraft(null)
+                      // The draft described a change that now IS the record; leaving it
+                      // would re-open the form with edits the user already committed.
+                      clearInstanceEditDraft(inst.id)
                       setEditBlockedId(null)
                       // A warm pane is an iframe pointed at the OLD local port with the
                       // OLD token. If the save tore the tunnel down (any transport

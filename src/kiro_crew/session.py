@@ -2790,18 +2790,30 @@ class SessionManager:
                     sess.first_turn = FirstTurnState.NOTHING_ARMED
                 was_new = first_turn.is_new
                 was_resumed = first_turn.resumed
-                return sess.provider, was_new, was_resumed
-            # Stale between claim and acquire — the semaphore has already been
-            # released by the re-validate. If the entry is still ours but the
-            # provider died, evict it and shut the dead provider down (mirrors
-            # the live-path stale handling above); otherwise another coroutine
-            # already recycled it. Then set `factory` for the cold-start path,
-            # which the `if _claimed is None` block skipped when we claimed a
-            # then-live session.
-            await self._evict_stale_session(key, sess)
-            if not self._provider_factory:
-                raise RuntimeError("No provider factory configured")
-            factory = self._provider_factory
+                if await self._apply_staged_gateway(key):
+                    # Recycle popped this occupant. Release its lease so a
+                    # waiter blocked in `_reacquire_and_validate` observes
+                    # the eviction instead of hanging on a semaphore that
+                    # no longer sits in the session map.
+                    sess.semaphore.release()
+                    if not self._provider_factory:
+                        raise RuntimeError("No provider factory configured")
+                    factory = self._provider_factory
+                else:
+                    return sess.provider, was_new, was_resumed
+            else:
+                # Stale between claim and acquire — the semaphore has already
+                # been released by the re-validate. If the entry is still
+                # ours but the provider died, evict it and shut the dead
+                # provider down (mirrors the live-path stale handling
+                # above); otherwise another coroutine already recycled it.
+                # Then set `factory` for the cold-start path, which the
+                # `if _claimed is None` block skipped when we claimed a
+                # then-live session.
+                await self._evict_stale_session(key, sess)
+                if not self._provider_factory:
+                    raise RuntimeError("No provider factory configured")
+                factory = self._provider_factory
 
         # Resolve the session model here — on the cold-start path only.
         # Existing-session reuse returns above via the fast path without needing
@@ -2849,6 +2861,11 @@ class SessionManager:
         # in between.
         if speculative and resume_sid and not speculative_resume:
             raise SpeculativeResumeRefused(key)
+
+        # Staged Gateway stays in the ContextVar through start/register.
+        # Applying here (before the same-key winner holds the semaphore)
+        # is what let two Discord users overwrite one sidecar and start
+        # with the other's bearer. Apply after acquire, below.
 
         # Try warm pool first (no resume — pooled processes have no prior session)
         logger.info(
@@ -3277,6 +3294,29 @@ class SessionManager:
                     _won_race_sess.first_turn = FirstTurnState.NOTHING_ARMED
                 was_new = first_turn.is_new
                 was_resumed = first_turn.resumed
+                if await self._apply_staged_gateway(key):
+                    _won_race_sess.semaphore.release()
+                    if not self._provider_factory:
+                        raise RuntimeError("No provider factory configured")
+                    if _won_race_retries >= _WON_RACE_MAX_RETRIES:
+                        raise RuntimeError(
+                            f"get_or_create({key!r}) exceeded {_WON_RACE_MAX_RETRIES} "
+                            "won-race retries — session kept going stale between acquire "
+                            "and re-validate"
+                        )
+                    return await self.get_or_create(
+                        key,
+                        agent=agent,
+                        channel_id=channel_id,
+                        approval_policy=approval_policy,
+                        model=model,
+                        cwd=cwd,
+                        extra_env=extra_env,
+                        speculative=speculative,
+                        speculative_resume=speculative_resume,
+                        _won_race_retries=_won_race_retries + 1,
+                        **extra_factory_kwargs,
+                    )
                 return _won_race_sess.provider, was_new, was_resumed
             # Stale winner: the semaphore has already been released by the
             # re-validate; retry from the top (cold-starts cleanly). Bounded so
@@ -3301,6 +3341,32 @@ class SessionManager:
                 **extra_factory_kwargs,
             )
 
+        # Creator path: the lease was acquired at registration. Apply
+        # now so a concurrent loser cannot have overwritten the sidecar
+        # before this winner owned the session.
+        if await self._apply_staged_gateway(key):
+            sess.semaphore.release()
+            if not self._provider_factory:
+                raise RuntimeError("No provider factory configured")
+            if _won_race_retries >= _WON_RACE_MAX_RETRIES:
+                raise RuntimeError(
+                    f"get_or_create({key!r}) exceeded {_WON_RACE_MAX_RETRIES} "
+                    "won-race retries — session kept going stale between acquire "
+                    "and re-validate"
+                )
+            return await self.get_or_create(
+                key,
+                agent=agent,
+                channel_id=channel_id,
+                approval_policy=approval_policy,
+                model=model,
+                cwd=cwd,
+                extra_env=extra_env,
+                speculative=speculative,
+                speculative_resume=speculative_resume,
+                _won_race_retries=_won_race_retries + 1,
+                **extra_factory_kwargs,
+            )
         return result
 
     async def reset(
@@ -5225,15 +5291,39 @@ class SessionManager:
         if session:
             session.principal = principal
 
-    def retract_principal_credentials(self, key: str) -> None:
+    async def _apply_staged_gateway(self, key: str) -> bool:
+        """Apply a staged login Gateway bind under this session's lease.
+
+        Returns True when the live ACP child was recycled and the caller
+        must cold-start. A credential-drop failure propagates so the turn
+        cannot continue with a leftover bearer.
+        """
+        from kiro_crew.platform.agentcore_gateway import apply_staged_session_gateway
+
+        return await apply_staged_session_gateway(self, key)
+
+    async def retract_principal_credentials(self, key: str) -> None:
         """Drop live inbound credentials for *key* after a principal unbind.
 
-        This layer only stores metadata on ``_Session.principal``. Gateway
-        sidecar / ACP-child recycle lands in a later stack PR; until then
-        this is a documented no-op so every unbind goes through
+        ``set_principal(None)`` is metadata-only. This hook recycles the
+        ACP child and clears the inbound sidecar so a synthetic reuse
+        cannot keep the previous human JWT / bearer. Callers go through
         :func:`kiro_crew.platform.agent_identity.clear_session_principal`
-        and cannot skip the retract hook once it exists.
+        so retract cannot be skipped when the metadata is cleared.
         """
+        key = self._fold_key(key)
+        from kiro_crew.platform.agentcore_gateway import (
+            GatewayCredentialError,
+            _recycle_live_session,
+            clear_inbound_sidecar,
+        )
+
+        recycled = await _recycle_live_session(self, key, why="unbind")
+        if not recycled:
+            raise GatewayCredentialError(
+                f"cannot retract leftover Gateway credentials for busy session {key}"
+            )
+        clear_inbound_sidecar(key)
 
     def set_approval_policy(self, key: str, policy: str) -> None:
         """Set the approval policy for an existing session."""

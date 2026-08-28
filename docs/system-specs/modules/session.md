@@ -316,7 +316,7 @@ key. `user_jwt` stays `None` until a companion annotates.
 | Dashboard | **unbound** — `_run_chat` publishes the pid sidecar only. A queued follow-up, a linked Slack reply, or another tab can steer the same slot, so binding the opener would run that later speaker under the opener's credentials. The verified `request["user"]` claim is still carried on the queue item for provenance; it is not a session principal. |
 | Slack / Discord / Telegram / … | `{channel}+{provider_user_id}` — exclusive-speaker sessions only. Shared-group conversations and `unified:{agent}` buckets stay unbound so a mid-turn steer from another member cannot run under the originator's credentials. `drive_turn` binds `ChannelTurn.principal_raw_id` only when `exclusive_principal` is true (default false) and the key is not unified. Slack / Discord / Telegram gate `raw_id` on the DM discriminator they already carry (IM `D…` / no guild thread / `chat_type == "private"`). |
 | CLI | `cli+{passwd name}` from the process UID on POSIX, or `cli+{token SID}` on Windows, via `bind_cli_principal`. Never `LOGNAME` / `USER` / `USERNAME`. Unbound when the lookup fails. |
-| Cron / TaskRunner | **unbound** — unattended turns publish the pid sidecar only and clear any leftover human principal |
+| Cron / TaskRunner / hook / channel-agent | **unbound** — unattended turns publish the pid sidecar only and clear any leftover human principal. `channel:` is `run_channel_agent`, not a human ChannelTurn. |
 | Subagent | inherit parent `subject`; child's `session_key` |
 | Injected cron / subagent-completion envelopes | **not a user** — `is_injected_envelope` is true; `derive_session_principal_for_injected` returns `None`. A normal user message raises `ValueError` so a silent `None` cannot look like "skip bind". |
 
@@ -350,15 +350,28 @@ omit `raw_id` the same way and publish **after** `get_or_create`
 acquires the session, so a concurrent human turn cannot have its
 principal cleared while it still holds the lease. Those turns
 (app-token, cron, taskrunner, synthesis, AutoNudge) publish the pid
-sidecar and clear leftover principal
-**metadata** (`set_principal(None)` inside `publish_turn_identity`).
-This layer has no live inbound credentials to retract.
-`clear_session_principal` / `retract_principal_credentials` are the
-later-stack seam for recycling an ACP child and dropping a sidecar;
-they are not on this PR's production unbind path. Channel dispatchers
-pass `{channel_type, provider_user_id}` the same way without a second
-session key. `tool_input` cannot supply `subject` / `userId` —
-`reject_tool_input_identity` refuses those kwargs.
+sidecar without bind — metadata `set_principal(None)` only.
+`clear_session_principal` after `get_or_create` would recycle the
+provider this turn just acquired.
+
+Channel dispatchers and the dashboard **stage** Gateway via
+`prepare_turn_gateway` / `prepare_session_gateway` before
+`get_or_create`. `SessionManager.get_or_create` applies the staged
+bind **after** the same-key winner holds the per-session semaphore:
+the existing-session path, the cold-start creator (after
+registration acquire), and the won-race loser (after reacquire).
+The staged ContextVar is not consumed before that acquire, so two
+Discord users posting into a new thread cannot overwrite one
+sidecar. A pre-lease apply is what raced JWTs and recycled an
+in-flight stream. When apply recycles the child, `get_or_create`
+retries so the next `session/new` reads the sidecar.
+Callers without `get_or_create` (CLI, unit tests) attach in
+`prepare_session_gateway`. A failed recycle or sidecar unlink raises
+`GatewayCredentialError` so the turn cannot continue with a leftover
+bearer. An unbound prepare also recycles when a live principal remains
+even if the sidecar was already cleared. `tool_input` cannot supply
+`subject` / `userId` — `reject_tool_input_identity` refuses those
+kwargs.
 
 Workload Gateway MCP is injected only on `session/new` as the live
 loopback SigV4 listen URL. The default Kiro transport is `AcpRuntime`
@@ -380,8 +393,14 @@ children (`create_session` / `load_session`) inject Gateway under
 the session's `crew_agent` argument, not the parent runtime's
 identity; subagent and task-runner callers pass the child agent. `login` uses JWT
 inbound, not instance IAM. The principal must already be known *before*
-`session/new` so a later login sidecar can attach on the first human
-turn. Login inbound sidecars are a later stack PR.
+`session/new` so a login sidecar can attach on the first human turn.
+Login posture writes a `0600` inbound sidecar (JWT or URL-only OAuth
+challenge) and `session/new` reads it; unattended login sessions
+(`cron:`, `taskrunner:`, `subagent:`, `hook:`, `channel:`, `wf:` /
+`wf-pool:` / `wf-author:` / `wf-unpooled:`, `_bg`, `_hb`) never attach. A companion JWT whose `expires_at` is already in the past is
+treated as absent before the sidecar is written, so `session/new`
+cannot delete it and attach rewrite it in a recycle loop. Expiry of a
+live sidecar recycles the ACP child before a new sidecar is written.
 
 ## Stop Orchestration
 

@@ -2566,6 +2566,433 @@ class TestHistoryPersistence:
             assert data["has_more"] is False
 
 
+# ── Save vs. permanent delete ──
+
+
+class TestSaveDoesNotResurrectDeletedSession:
+    """#6677: a save must not recreate a session whose permanent delete committed.
+
+    ``delete_session`` unlinks under the same ``_locked`` region the save
+    holds, leaves no tombstone, and reports success. A save routed through
+    ``save_slot_off_loop`` takes the patient acquire, so it can sit waiting
+    while the delete runs to completion ahead of it — the sequential
+    delete-then-save below exercises exactly the code path such a save takes
+    once the lock is finally granted (file gone, slot still carrying its
+    in-memory window).
+    """
+
+    def test_save_after_committed_delete_does_not_recreate_the_file(self, tmp_path, monkeypatch):
+        from kiro_crew.dashboard.chat_persistence import _save_slot_to_history
+
+        monkeypatch.setattr("kiro_crew.dashboard.state.config_dir", lambda: tmp_path)
+        state = _make_state(tmp_path)
+        slot = state.get_or_create_slot("gone")
+        slot.append("user", "hello")
+        slot.append("assistant", "hi")
+        slot.drain()
+        # First save through the real path: the session now exists on disk and
+        # the slot has learned it (``_disk_window_len`` > 0).
+        assert _save_slot_to_history(state, slot, force=True) is True
+        path = state.conversation_log._path("dashboard:gone")
+        assert path.exists()
+        assert slot._disk_window_len > 0
+
+        # The permanent delete commits and reports success…
+        assert state.conversation_log.delete_session("dashboard:gone") is True
+        assert not path.exists()
+
+        # …so a save that acquires the lock afterwards must NOT undo it, even
+        # though its window still holds the whole conversation. The ``False``
+        # return is the caller-visible signal that nothing was persisted.
+        assert _save_slot_to_history(state, slot, force=True) is False
+        assert not path.exists(), (
+            "a save that lost the race to a committed permanent delete "
+            "recreated the session file"
+        )
+
+    def test_resumed_slot_save_after_delete_does_not_recreate_the_file(self, tmp_path, monkeypatch):
+        """The ``_resumed_count`` evidence arm: a slot restored from history
+        (no save of its own yet) must also honor a committed delete."""
+        from kiro_crew.dashboard.chat_persistence import _save_slot_to_history
+
+        monkeypatch.setattr("kiro_crew.dashboard.state.config_dir", lambda: tmp_path)
+        state = _make_state(tmp_path)
+        log = state.conversation_log
+        log.append("dashboard:revived", "user", "old turn")
+        slot = state.get_or_create_slot("revived")
+        slot.append("user", "old turn")
+        slot.drain()
+        # As the restore path records them: the resumed count AND the observed
+        # disk identity (every hydrate site records both).
+        slot._resumed_count = 1
+        slot._disk_meta_created_at = str(log.get_metadata("dashboard:revived")["created_at"])
+        assert slot._disk_window_len == 0
+
+        assert log.delete_session("dashboard:revived") is True
+        path = log._path("dashboard:revived")
+        assert not path.exists()
+
+        _save_slot_to_history(state, slot, force=True)
+        assert not path.exists(), "a resumed slot's save recreated a permanently deleted session"
+
+    @pytest.mark.asyncio
+    async def test_fork_aborts_even_after_a_flush_consumed_the_delete_signal(
+        self, tmp_path, monkeypatch
+    ):
+        """The flush-ordering bypass: a NON-dirty deleted slot must still not fork.
+
+        The periodic 5s flush can hit the delete-won guard first and clear
+        ``_dirty``. The fork then skips its own flush arms entirely (they are
+        gated on ``slot._dirty``), the disk read comes back empty, and
+        ``all_messages`` falls back to the in-memory window — republishing the
+        deleted conversation with no save ever returning ``False`` to the fork.
+        The direct ``session_was_deleted`` probe must refuse it anyway.
+        """
+        from kiro_crew.dashboard.chat_persistence import _save_slot_to_history
+
+        monkeypatch.setattr("kiro_crew.dashboard.state.config_dir", lambda: tmp_path)
+        state = _make_state(tmp_path)
+        slot = state.get_or_create_slot("forkclean")
+        slot.append("user", "keep me?", "msg msg-u")
+        slot.append("assistant", "sure", "msg msg-a")
+        slot.drain()
+        _save_slot_to_history(state, slot, force=True)
+
+        assert state.conversation_log.delete_session("dashboard:forkclean") is True
+        # Model the flush having consumed the delete-won signal already.
+        slot._dirty = False
+
+        async with TestClient(TestServer(_make_app(state))) as client:
+            resp = await client.post(
+                "/api/chat/slots/forkclean/fork",
+                json={"prompt": "forked"},
+            )
+            payload = await resp.json()
+
+        assert (
+            resp.status == 409
+        ), f"non-dirty fork of a deleted session must abort, got {resp.status} {payload}"
+        session_files = [p.name for p in tmp_path.glob("*.jsonl")]
+        assert (
+            session_files == []
+        ), f"a fork of the deleted conversation was published: {session_files}"
+
+    @pytest.mark.asyncio
+    async def test_transfer_bundle_refuses_a_deleted_session(self, tmp_path, monkeypatch):
+        """Same bypass on the export path: a non-dirty deleted slot must not bundle."""
+        from kiro_crew.dashboard import session_transfer as st
+        from kiro_crew.dashboard.chat_persistence import _save_slot_to_history
+
+        monkeypatch.setattr("kiro_crew.dashboard.state.config_dir", lambda: tmp_path)
+        state = _make_state(tmp_path)
+        slot = state.get_or_create_slot("bundlegone")
+        slot.append("user", "ship me?", "msg msg-u")
+        slot.drain()
+        _save_slot_to_history(state, slot, force=True)
+
+        assert state.conversation_log.delete_session("dashboard:bundlegone") is True
+        slot._dirty = False
+
+        with pytest.raises(st.SnapshotUnstable, match="permanently deleted"):
+            await st.build_transfer_bundle_async(state, slot, origin="test")
+
+    @pytest.mark.asyncio
+    async def test_transfer_refuses_a_delete_landing_during_assembly(self, tmp_path, monkeypatch):
+        """A delete completing INSIDE the threaded bundle read must still refuse.
+
+        The assembly read is the builder's longest await, so the pre-read probe
+        can pass and the permanent delete complete before the bundle returns —
+        the bundle in hand is the destroyed conversation. The post-assembly
+        re-check must catch it.
+        """
+        from kiro_crew.dashboard import session_transfer as st
+        from kiro_crew.dashboard.chat_persistence import _save_slot_to_history
+
+        monkeypatch.setattr("kiro_crew.dashboard.state.config_dir", lambda: tmp_path)
+        state = _make_state(tmp_path)
+        slot = state.get_or_create_slot("midassembly")
+        slot.append("user", "racing", "msg msg-u")
+        slot.drain()
+        _save_slot_to_history(state, slot, force=True)
+        slot._dirty = False
+
+        real_assemble = st._read_and_assemble
+
+        def _assemble_with_delete_landing_inside(*args, **kwargs):
+            bundle = real_assemble(*args, **kwargs)
+            # The permanent delete commits while the worker thread is still
+            # inside the assembly (after the pre-read probe passed).
+            assert state.conversation_log.delete_session("dashboard:midassembly") is True
+            return bundle
+
+        monkeypatch.setattr(st, "_read_and_assemble", _assemble_with_delete_landing_inside)
+
+        with pytest.raises(st.SnapshotUnstable, match="permanently deleted"):
+            await st.build_transfer_bundle_async(state, slot, origin="test")
+
+    def test_save_does_not_merge_into_a_file_recreated_after_the_delete(
+        self, tmp_path, monkeypatch
+    ):
+        """Delete -> foreign append recreates the file -> pending save must skip.
+
+        ``delete_session`` leaves no tombstone, so a channel/cron
+        ``append_off_loop`` landing after the delete creates a FRESH session
+        file (new metadata ``created_at``). A pending save that only checked
+        file existence would merge the deleted window into that new transcript
+        — resurrecting the destroyed conversation inside someone else's rows.
+        The guard must recognize the new incarnation by its identity and skip.
+        """
+        from kiro_crew.dashboard.chat_persistence import _save_slot_to_history
+
+        monkeypatch.setattr("kiro_crew.dashboard.state.config_dir", lambda: tmp_path)
+        state = _make_state(tmp_path)
+        slot = state.get_or_create_slot("reborn")
+        slot.append("user", "the deleted conversation", "msg msg-u")
+        slot.drain()
+        assert _save_slot_to_history(state, slot, force=True) is True
+        assert slot._disk_meta_created_at, "save must record the disk identity"
+
+        log = state.conversation_log
+        assert log.delete_session("dashboard:reborn") is True
+        # A foreign writer recreates the session file with a fresh identity.
+        log.append("dashboard:reborn", "assistant", "foreign row in the new file")
+        path = log._path("dashboard:reborn")
+        assert path.exists()
+
+        assert _save_slot_to_history(state, slot, force=True) is False
+        content = path.read_text(encoding="utf-8")
+        assert (
+            "the deleted conversation" not in content
+        ), "the pending save merged the deleted window into the recreated file"
+        assert (
+            "foreign row in the new file" in content
+        ), "the guard must leave the new incarnation untouched"
+
+    def test_channel_surfaced_slot_records_the_disk_identity(self, tmp_path, monkeypatch):
+        """The channel surfacing path must arm the delete-won identity too.
+
+        ``surface_channel_session`` adopts an append-created transcript — its
+        slot never runs the dashboard rehydrate paths, so without recording
+        ``_disk_meta_created_at`` here the identity arm of the delete-won
+        guard fails open for every channel tab: delete -> inbound append
+        recreates the file -> the pending save merges the deleted window into
+        the new transcript.
+        """
+        from kiro_crew.dashboard import channel_slots
+        from kiro_crew.dashboard.chat_persistence import _save_slot_to_history
+
+        monkeypatch.setattr("kiro_crew.dashboard.state.config_dir", lambda: tmp_path)
+        state = _make_state(tmp_path)
+        log = state.conversation_log
+        key = "slack:thread-77"
+        log.append(key, "user", "channel turn")
+        meta = log.get_metadata(key)
+        assert meta.get("created_at"), "fixture transcript must carry an identity"
+
+        slot = channel_slots.surface_channel_session(
+            state,
+            {"key": key, "title": "chan"},
+            meta,
+            log.read_messages_chained(key),
+            session_key=key,
+        )
+        assert slot is not None
+        assert slot._disk_meta_created_at == str(
+            meta["created_at"]
+        ), "channel surfacing must record the observed disk identity"
+
+        # Delete, then a foreign append recreates the file with a new identity:
+        # the surviving slot's pending save must skip, not merge.
+        assert log.delete_session(key) is True
+        log.append(key, "assistant", "new incarnation row")
+        assert _save_slot_to_history(state, slot, force=True) is False
+        content = log._path(key).read_text(encoding="utf-8")
+        assert (
+            "channel turn" not in content
+        ), "the channel slot's save merged the deleted window into the recreated file"
+
+    def test_failed_first_save_is_not_mistaken_for_deletion(self, tmp_path, monkeypatch):
+        """A fork whose best-effort first save failed must still persist on retry.
+
+        ``chat_fork`` saves the destination slot best-effort and then sets
+        ``_resumed_count`` unconditionally — a transient first-write failure is
+        swallowed (dirty re-armed) and leaves a slot with resumed evidence but
+        NO file and NO observed identity. An evidence gate built on the
+        counters alone would misread that as "was on disk, now deleted", skip
+        the retry, clear ``_dirty``, and lose the acknowledged fork at the next
+        restart. The gate must require an observed disk identity
+        (``_disk_meta_created_at``), which only a real hydrate or a committed
+        save records.
+        """
+        from kiro_crew.dashboard.chat_persistence import _save_slot_to_history
+
+        monkeypatch.setattr("kiro_crew.dashboard.state.config_dir", lambda: tmp_path)
+        state = _make_state(tmp_path)
+        slot = state.get_or_create_slot("forkchild")
+        slot.append("user", "the forked conversation", "msg msg-u")
+        slot.drain()
+        # As chat_fork leaves the slot when its best-effort save failed: the
+        # optimistic counter is set, no write ever committed, no identity.
+        slot._resumed_count = len(slot.messages)
+        assert slot._disk_meta_created_at == ""
+
+        assert (
+            _save_slot_to_history(state, slot, force=True) is True
+        ), "the retry of a failed first save was misread as delete-won"
+        path = state.conversation_log._path("dashboard:forkchild")
+        assert path.exists(), "the acknowledged fork never reached disk"
+        assert "the forked conversation" in path.read_text(encoding="utf-8")
+
+    def test_zero_message_resumed_session_delete_still_wins(self, tmp_path, monkeypatch):
+        """A restored EMPTY session's delete must beat the save of its first message.
+
+        A zero-message restore leaves every window counter at 0, so an
+        evidence gate that requires the counters alongside the identity skips
+        the guard for exactly this slot — the save of the session's first
+        message would recreate the deleted history. Identity alone must gate.
+        """
+        from kiro_crew.dashboard.chat_persistence import _save_slot_to_history
+
+        monkeypatch.setattr("kiro_crew.dashboard.state.config_dir", lambda: tmp_path)
+        state = _make_state(tmp_path)
+        log = state.conversation_log
+        # A session file with metadata but no message rows — e.g. a titled
+        # session whose turns were all trimmed/consolidated away.
+        log.update_metadata("dashboard:empty", {"title": "empty but real"})
+        meta = log.get_metadata("dashboard:empty")
+        assert meta.get("created_at")
+
+        slot = state.get_or_create_slot("empty")
+        # As a restore of that session records it: identity observed, all
+        # window counters zero (nothing to load).
+        slot._disk_meta_created_at = str(meta["created_at"])
+        assert slot._resumed_count == 0
+        assert slot._disk_older_count == 0
+        assert slot._disk_window_len == 0
+
+        # First message arrives, then the permanent delete wins the lock.
+        slot.append("user", "first message", "msg msg-u")
+        slot.drain()
+        assert log.delete_session("dashboard:empty") is True
+
+        assert _save_slot_to_history(state, slot, force=True) is False
+        assert not log._path(
+            "dashboard:empty"
+        ).exists(), "the first-message save recreated a deleted zero-message session"
+
+    def test_unreadable_metadata_defers_the_save_instead_of_writing(self, tmp_path, monkeypatch):
+        """A transient metadata read failure must fail CLOSED, not blank the check.
+
+        ``get_metadata`` returns ``{}`` for both "no metadata" and "read
+        failed"; blanking the identity comparison on a transient failure would
+        let a pending save overwrite a replacement session with deleted
+        content. The save must refuse to write (raising, so ``_dirty`` stays
+        armed and the flush retries) until the metadata is readable again.
+        """
+        from kiro_crew.dashboard.chat_persistence import _save_slot_to_history
+
+        monkeypatch.setattr("kiro_crew.dashboard.state.config_dir", lambda: tmp_path)
+        state = _make_state(tmp_path)
+        log = state.conversation_log
+        slot = state.get_or_create_slot("flaky")
+        slot.append("user", "hello", "msg msg-u")
+        slot.drain()
+        assert _save_slot_to_history(state, slot, force=True) is True
+        before = log._path("dashboard:flaky").read_text(encoding="utf-8")
+
+        monkeypatch.setattr(log, "get_metadata_status", lambda key: ({}, False))
+        with pytest.raises(OSError, match="unreadable"):
+            _save_slot_to_history(state, slot, force=True)
+        assert (
+            log._path("dashboard:flaky").read_text(encoding="utf-8") == before
+        ), "the save wrote through an unverifiable identity"
+
+    def test_probe_refuses_the_copy_when_metadata_is_unreadable(self, tmp_path, monkeypatch):
+        """``session_was_deleted`` must fail closed on an unreadable metadata line."""
+        from kiro_crew.dashboard.chat_persistence import (
+            _save_slot_to_history,
+            session_was_deleted,
+        )
+
+        monkeypatch.setattr("kiro_crew.dashboard.state.config_dir", lambda: tmp_path)
+        state = _make_state(tmp_path)
+        log = state.conversation_log
+        slot = state.get_or_create_slot("murky")
+        slot.append("user", "hello", "msg msg-u")
+        slot.drain()
+        assert _save_slot_to_history(state, slot, force=True) is True
+        assert session_was_deleted(state, slot) is False
+
+        monkeypatch.setattr(log, "get_metadata_status", lambda key: ({}, False))
+        assert (
+            session_was_deleted(state, slot) is True
+        ), "an unverifiable identity must refuse the copy, not allow it"
+
+    def test_first_save_of_a_fresh_slot_still_creates_the_file(self, tmp_path, monkeypatch):
+        """Control: the guard must not break the normal first create — a
+        brand-new slot has no on-disk evidence and starts with no file."""
+        from kiro_crew.dashboard.chat_persistence import _save_slot_to_history
+
+        monkeypatch.setattr("kiro_crew.dashboard.state.config_dir", lambda: tmp_path)
+        state = _make_state(tmp_path)
+        slot = state.get_or_create_slot("fresh")
+        slot.append("user", "first message")
+        slot.drain()
+
+        _save_slot_to_history(state, slot, force=True)
+        assert state.conversation_log._path(
+            "dashboard:fresh"
+        ).exists(), "the delete-won guard aborted a legitimate first save"
+
+    @pytest.mark.asyncio
+    async def test_fork_aborts_when_the_source_was_deleted(self, tmp_path, monkeypatch):
+        """A fork must not republish a permanently deleted conversation.
+
+        The fork's pre-copy flush runs with ``best_effort=False`` and used to
+        treat any non-raising return as a confirmed durable write. A delete-won
+        skip raises nothing, and the fork's DESTINATION slot is brand new — it
+        carries no delete evidence, so its save would proceed and the destroyed
+        conversation would come back under a fresh key. The fork must abort
+        instead.
+        """
+        from kiro_crew.dashboard.chat_persistence import _save_slot_to_history
+
+        monkeypatch.setattr("kiro_crew.dashboard.state.config_dir", lambda: tmp_path)
+        state = _make_state(tmp_path)
+        slot = state.get_or_create_slot("forkgone")
+        slot.append("user", "keep me?", "msg msg-u")
+        slot.append("assistant", "sure", "msg msg-a")
+        slot.drain()
+        _save_slot_to_history(state, slot, force=True)
+        # New unpersisted activity keeps the slot dirty, so the fork takes its
+        # durable-flush arm.
+        slot.append("user", "one more", "msg msg-u")
+        slot._dirty = True
+
+        assert state.conversation_log.delete_session("dashboard:forkgone") is True
+
+        async with TestClient(TestServer(_make_app(state))) as client:
+            resp = await client.post(
+                "/api/chat/slots/forkgone/fork",
+                json={"prompt": "forked"},
+            )
+            payload = await resp.json()
+
+        assert (
+            resp.status == 409
+        ), f"fork of a deleted session must abort, got {resp.status} {payload}"
+        assert not state.conversation_log._path(
+            "dashboard:forkgone"
+        ).exists(), "the fork's flush recreated the deleted source session"
+        # No fork session file may exist either — the copy was refused.
+        session_files = [
+            p.name for p in tmp_path.glob("*.jsonl") if "forkgone" in p.name or "fork" in p.name
+        ]
+        assert (
+            session_files == []
+        ), f"a fork of the deleted conversation was published: {session_files}"
+
+
 # ── Slot lifecycle ──
 
 
@@ -11298,6 +11725,13 @@ class TestFolderAssignmentPersistence:
         slot = state.get_or_create_slot("resumedslot")
         slot.append("user", "old message from before restart")
         slot.drain()
+        # A genuinely resumed slot's file exists on disk (the restore read it).
+        # Persist first so the fixture matches reality — a slot claiming
+        # on-disk history whose file is missing is the delete-won state the
+        # save now refuses to recreate (#6677).
+        from kiro_crew.dashboard.chat_persistence import _save_slot_to_history
+
+        _save_slot_to_history(state, slot, force=True)
         # Mark slot as a resumed session (simulates being restored from disk).
         # The guard fires when _resumed_count >= len(messages).
         slot._resumed_count = len(slot.messages)
@@ -11310,7 +11744,7 @@ class TestFolderAssignmentPersistence:
             )
             assert resp.status == 200
             path = tmp_path / "dashboard_resumedslot.jsonl"
-            assert path.exists(), "folder_id save must reach disk on resumed session"
+            assert path.exists(), "fixture save should have created the session file"
             import json
 
             meta = json.loads(path.read_text(encoding="utf-8").split("\n")[0])
@@ -11332,13 +11766,19 @@ class TestFolderAssignmentPersistence:
         slot = state.get_or_create_slot("pinslot")
         slot.append("user", "old message")
         slot.drain()
+        # Persist first: a resumed slot's file exists on disk (see the folder
+        # regression above — the missing-file variant is the delete-won state
+        # the save refuses to recreate, #6677).
+        from kiro_crew.dashboard.chat_persistence import _save_slot_to_history
+
+        _save_slot_to_history(state, slot, force=True)
         slot._resumed_count = len(slot.messages)
         app = _make_folder_app(state)
         async with TestClient(TestServer(app)) as client:
             resp = await client.patch("/api/chat/slots/pinslot/pin", json={"pinned": True})
             assert resp.status == 200
             path = tmp_path / "dashboard_pinslot.jsonl"
-            assert path.exists(), "pinned save must reach disk on resumed session"
+            assert path.exists(), "fixture save should have created the session file"
             import json
 
             meta = json.loads(path.read_text(encoding="utf-8").split("\n")[0])
@@ -11360,6 +11800,12 @@ class TestFolderAssignmentPersistence:
         slot = state.get_or_create_slot("forceslot")
         slot.append("user", "hello")
         slot.drain()
+        # Persist first: a genuinely resumed slot's file exists on disk. (The
+        # missing-file variant is the delete-won state the save refuses to
+        # recreate, #6677.)
+        _save_slot_to_history(state, slot, force=True)
+        path = tmp_path / "dashboard_forceslot.jsonl"
+        assert path.exists()
         slot._resumed_count = len(slot.messages)
         # Model a genuinely-resumed, UNCHANGED slot: restore sets _dirty=False.
         # (A dirty slot — e.g. an in-place stop-event edit — must NOT be skipped;
@@ -11367,15 +11813,16 @@ class TestFolderAssignmentPersistence:
         slot._dirty = False
         slot.folder_id = "f-force"
 
-        # Without force — save is skipped by the guard, no file written.
-        _save_slot_to_history(state, slot)
-        path = tmp_path / "dashboard_forceslot.jsonl"
-        assert not path.exists(), "guard must skip save when not forced"
-
-        # With force — save bypasses the guard, file is written with folder_id.
-        _save_slot_to_history(state, slot, force=True)
-        assert path.exists(), "force=True must bypass the guard"
         import json
+
+        # Without force — the resumed-count guard skips the save, so the
+        # metadata mutation must NOT reach disk.
+        _save_slot_to_history(state, slot)
+        meta = json.loads(path.read_text(encoding="utf-8").split("\n")[0])
+        assert meta.get("folder_id") is None, "guard must skip save when not forced"
+
+        # With force — save bypasses the guard, folder_id is written.
+        _save_slot_to_history(state, slot, force=True)
 
         meta = json.loads(path.read_text(encoding="utf-8").split("\n")[0])
         assert meta.get("folder_id") == "f-force"

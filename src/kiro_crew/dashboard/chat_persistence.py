@@ -897,6 +897,10 @@ def _rehydrate_slot_from_history(
         )
         if meta.get("created_at"):
             slot.created_at = meta["created_at"]
+        # The identity of the file this restore just read — lets a later save
+        # recognize a file recreated by another writer after a permanent
+        # delete (delete-won guard).
+        slot._disk_meta_created_at = str(meta.get("created_at") or "")
         # Member keys keep the binding-derived agent/mode: transcript metadata
         # is the operator-editable file the pin must not re-derive from.
         if meta.get("agent") and _member_identity is None:
@@ -1363,6 +1367,10 @@ def _apply_recent_session(
     )
     if meta.get("created_at"):
         slot.created_at = meta["created_at"]
+    # The identity of the file this restore just read — lets a later save
+    # recognize a file recreated by another writer after a permanent delete
+    # (delete-won guard).
+    slot._disk_meta_created_at = str(meta.get("created_at") or "")
     # Member keys keep the binding-derived agent/mode: transcript metadata is
     # the operator-editable file the pin must not re-derive from.
     if meta.get("agent") and _member_identity is None:
@@ -2341,7 +2349,7 @@ def _save_slot_to_history(
     closed_at: float | None = None,
     force: bool = False,
     rewrite: bool = False,
-) -> None:
+) -> bool:
     """Persist slot messages to JSONL history (append-safe).
 
     The session file is modeled as **frozen prefix + live window**:
@@ -2376,9 +2384,14 @@ def _save_slot_to_history(
     tab_id chaining is 1:1 (a slot's tab_id maps to exactly one file — fork makes
     a fresh slot with its own file), so this never reads/writes a sibling and
     legacy no-tab_id sessions stay isolated.
+
+    Returns ``False`` only when the delete-won guard aborted the save because
+    the session was permanently deleted while this save awaited the lock — the
+    in-memory window was NOT persisted and must not be treated as durable.
+    Every other completion (including the benign no-op skips) returns ``True``.
     """
     if not state.conversation_log:
-        return
+        return True
     # An explicit message snapshot always means "this is the full authoritative
     # window state" → rewrite. Edit paths (rewind/regenerate/fork) pass a snapshot.
     # A slot left in _pending_rewrite by a failed inline rewrite also takes
@@ -2457,7 +2470,7 @@ def _save_slot_to_history(
             note_auth_key,
         )
     if not window:
-        return
+        return True
     # Skip a pure no-op: a freshly resumed slot with no new AND no edited
     # messages. ``slot._dirty`` is set by both append and in-place edits
     # (update_message / _resolve_stop_event / file-change + mcp_oauth patches),
@@ -2472,7 +2485,7 @@ def _save_slot_to_history(
         and not force
         and not rewrite
     ):
-        return
+        return True
     try:
         # Hold the SAME per-session cross-process lock that ``append`` /
         # ``append_off_loop`` / rotate / rewrite / metadata mutations take, across
@@ -2488,9 +2501,101 @@ def _save_slot_to_history(
         # ``save_slot_off_loop`` helper routes on-loop callers to a worker thread
         # so they take the patient acquire path instead of dropping the save.
         with state.conversation_log._locked(history_key):
-            existing_meta = state.conversation_log.get_metadata(history_key)
+            # Status form, not bare ``get_metadata``: the delete-won identity
+            # comparison below is exactly the "empty result triggers something
+            # destructive" case that ``get_metadata_status`` exists for — a
+            # transient read failure returns ``{}`` from the bare getter,
+            # indistinguishable from "no metadata", which would blank the
+            # identity check and let a pending save overwrite a replacement
+            # session with deleted content.
+            existing_meta, _meta_readable = state.conversation_log.get_metadata_status(history_key)
 
             path = state.conversation_log._path(history_key)
+            # ── Delete-won guard ────────────────────────────────────────────
+            # ``delete_session`` unlinks the session file under the SAME
+            # ``_locked`` region and deliberately leaves no tombstone (its
+            # docstring notes a concurrent writer can recreate the session
+            # once it releases the lock). ``save_slot_off_loop`` routes
+            # on-loop callers to a worker thread that takes the PATIENT
+            # acquire, so this save can legitimately sit waiting while a
+            # permanent delete runs to completion ahead of it — writing now
+            # would silently undo a delete that already reported success,
+            # resurrecting the conversation in Older Sessions. A missing
+            # file alone is NOT that signal: a brand-new slot's first save
+            # also starts with no file. The abort therefore requires
+            # evidence that this slot's session HAS been on disk before —
+            # it was resumed from history (``_resumed_count``), its window
+            # has older lines on disk (``disk_older``), or one of this
+            # slot's own saves already committed (``_disk_window_len``).
+            # A fresh slot has none of these and proceeds with a normal
+            # first create. (``path`` is resolved after the delete, so for a
+            # legacy-aliased Slack key it may name the canonical file rather
+            # than the legacy one the delete unlinked — both are gone, so
+            # the answer is the same.) Returning cleanly (no mkdir, no
+            # write, no raise) lets the flush loop clear ``_dirty`` so the
+            # delete's reported success stands; the ``False`` return lets
+            # callers that must CONFIRM durability (fork, transfer export)
+            # distinguish this skip from a committed write. Only a missing
+            # file counts as the delete witness — any other ``stat`` failure
+            # (permissions, device not ready) propagates to the outer
+            # handler, which re-raises and leaves the retry armed.
+            _delete_won = False
+            # Evidence is the slot having OBSERVED its file on disk, and
+            # ``_disk_meta_created_at`` is that observation: recorded exactly
+            # at the hydrate sites and at each committed save, nowhere else.
+            # Identity ALONE is the gate. The window counters take no part in
+            # it, in either direction: fork/transfer set ``_resumed_count``
+            # optimistically after a best-effort first save (a transient
+            # failure would read as "was on disk, now gone" and eat the retry
+            # best-effort re-armed), and a restored ZERO-message session has
+            # all-zero counters while its delete must still win against the
+            # save of its first message.
+            _known = slot._disk_meta_created_at
+            if _known:
+                try:
+                    path.stat()
+                except FileNotFoundError:
+                    _delete_won = True
+                else:
+                    # The file EXISTS but may not be the one this slot knows: a
+                    # permanent delete followed by another writer's append (a
+                    # channel/cron ``append_off_loop``) creates a FRESH file
+                    # with a new metadata ``created_at``. Merging this slot's
+                    # window into that file would restore the deleted
+                    # conversation into the new transcript. ``created_at`` is
+                    # the file's identity — the save always carries the on-disk
+                    # value forward, so for a continuously-existing file it
+                    # never changes. An UNREADABLE metadata line fails CLOSED:
+                    # the identity cannot be verified, so the save must not
+                    # proceed — raising (rather than returning False) leaves
+                    # ``_dirty`` armed via the outer handler, so the flush
+                    # retries once the transient read failure clears, instead
+                    # of the delete-won path discarding the content. A
+                    # readable-but-absent ``created_at`` (legacy meta) fails
+                    # open to the pre-guard behavior.
+                    if not _meta_readable:
+                        raise OSError(
+                            f"history metadata for {history_key} is transiently "
+                            "unreadable; cannot verify the session's identity "
+                            "before writing — save deferred for retry"
+                        )
+                    _current = str(existing_meta.get("created_at") or "")
+                    if _current and _current != _known:
+                        _delete_won = True
+            if _delete_won:
+                # WARNING, with the slot key: for a slot the delete's cleanup
+                # could not pop (e.g. a cron-linked tab whose slot key does not
+                # match any spelling the cleanup probes), every later save of
+                # new activity aborts here — the slot's in-memory content is
+                # no longer durable, and this line is the only operator-visible
+                # evidence of that.
+                logger.warning(
+                    "Skipping history save for %s (slot=%s): the session was "
+                    "permanently deleted while this save awaited the lock",
+                    history_key,
+                    slot.key,
+                )
+                return False
             path.parent.mkdir(parents=True, exist_ok=True)
             meta_line: dict = {
                 "_type": "metadata",
@@ -2780,6 +2885,11 @@ def _save_slot_to_history(
             # Record how many window messages are now on disk so memory trimming
             # can safely fold leading window messages into the frozen prefix.
             slot._disk_window_len = len(window)
+            # Record the disk identity this save just wrote (carried forward
+            # from ``existing_meta`` when present), so the delete-won guard can
+            # recognize a file recreated by another writer after a permanent
+            # delete on the NEXT save.
+            slot._disk_meta_created_at = str(meta_line.get("created_at") or "")
             # Record the post-write mtime in the frozen-prefix cache (even when
             # there is no frozen prefix, ``disk_older == 0``). The cache doubles
             # as the "did another process touch this file since we last wrote
@@ -2805,9 +2915,82 @@ def _save_slot_to_history(
                 slot._frozen_prefix_cache = None
             state.conversation_log._invalidate_cache(history_key)
             state.conversation_log.note_tab_id(history_key, tab_id)
+            return True
     except Exception:
         logger.error("Failed to save slot %s to history", slot.key, exc_info=True)
         raise
+
+
+def session_was_deleted(state: DashboardState, slot: _ChatSlot) -> bool:
+    """True when this slot's session was permanently deleted out from under it.
+
+    The same delete witness as the delete-won guard in
+    :func:`_save_slot_to_history`, exposed for callers that REPUBLISH a slot's
+    content (fork, transfer export) and cannot rely on observing the guard's
+    ``False`` return: the periodic 5s flush can hit the guard first and clear
+    ``_dirty``, after which those callers skip their own flush arm entirely and
+    would copy from the in-memory window. This probe answers directly, however
+    the flush ordering fell out. Same evidence rule: the slot must have
+    OBSERVED its file on disk (``_disk_meta_created_at`` non-empty — recorded
+    at the hydrate sites and at committed saves, nowhere else), so a fresh
+    slot is never "deleted". Witnesses, in order: a missing file
+    (``FileNotFoundError``; any other ``stat`` failure also refuses — the
+    file's existence is unverifiable, same fail-closed rule as the metadata
+    read), and an on-disk ``created_at`` that no longer matches the observed one (a
+    fresh incarnation created after the delete). An UNREADABLE metadata line
+    returns True — identity unverifiable, so the copy is refused (fork 409 /
+    transfer ``SnapshotUnstable``, both retryable) rather than republishing.
+    Lock-free: a permanent delete never un-happens, so a True is stable; a
+    False can race a delete landing right after, which is the same residual
+    as a delete landing right after the copy itself completed.
+    """
+    if not state.conversation_log:
+        return False
+    # Same evidence rule as the guard: the slot must have OBSERVED its file on
+    # disk, and ``_disk_meta_created_at`` is that observation (recorded at the
+    # hydrate sites and at committed saves, nowhere else). Identity alone is
+    # the gate — the window counters take no part (fork/transfer set
+    # ``_resumed_count`` optimistically after a best-effort save that may have
+    # failed, and a restored zero-message session has all-zero counters).
+    known = str(getattr(slot, "_disk_meta_created_at", "") or "")
+    if not known:
+        return False
+    path_fn = getattr(state.conversation_log, "_path", None)
+    if path_fn is None:
+        # A log without a path resolver (stub/alternate store) cannot witness a
+        # delete — same fail-open-is-fail-safe rule as the OSError arm below.
+        return False
+    try:
+        path_fn(slot_history_key(slot)).stat()
+    except FileNotFoundError:
+        return True
+    except OSError:
+        # Any other stat failure fails CLOSED, like the metadata read below:
+        # the file's existence cannot be verified, so the copy is refused
+        # (retryably) rather than republishing what may be a deleted
+        # conversation from the surviving in-memory window.
+        return True
+    # The file exists but may be a fresh incarnation created by another writer
+    # AFTER the delete (e.g. a channel/cron append) — same identity rule as the
+    # save's own guard: the observed ``created_at`` no longer matching the
+    # on-disk one means this slot's session was deleted and the file belongs
+    # to a new one. Status form for the same reason as the guard: a transient
+    # metadata read failure must not blank the comparison. UNREADABLE fails
+    # CLOSED here too — the copy is refused (fork 409 / transfer
+    # SnapshotUnstable, both retryable) rather than republishing content whose
+    # identity cannot be verified.
+    meta_fn = getattr(state.conversation_log, "get_metadata_status", None)
+    if meta_fn is not None:
+        try:
+            current_meta, readable = meta_fn(slot_history_key(slot))
+        except Exception:
+            return True  # cannot verify identity — refuse the copy
+        if not readable:
+            return True
+        current = str((current_meta or {}).get("created_at") or "")
+        if current and current != known:
+            return True
+    return False
 
 
 async def save_slot_off_loop(
@@ -2820,7 +3003,7 @@ async def save_slot_off_loop(
     force: bool = False,
     rewrite: bool = False,
     best_effort: bool = True,
-) -> None:
+) -> bool:
     """Persist a slot from the event loop without blocking or dropping the save.
 
     :func:`_save_slot_to_history` holds the per-session cross-process
@@ -2846,10 +3029,18 @@ async def save_slot_off_loop(
     close/cleanup) that must CONFIRM the durable write succeeded before removing
     the session: the save still runs off-loop (patient acquire), but any
     exception propagates so the caller can roll back and keep the slot.
+
+    Returns ``False`` only when the save was skipped because the session was
+    permanently deleted while the save awaited the lock (the delete-won guard
+    in :func:`_save_slot_to_history`) — that skip raises nothing, for either
+    ``best_effort`` mode, so a clean return NO LONGER proves a committed write.
+    Callers that go on to republish the slot's content elsewhere (fork, the
+    transfer export) must check the return; archival callers (close/cleanup)
+    may ignore it — the delete already disposed of what they were archiving.
     """
 
-    def _do() -> None:
-        _save_slot_to_history(
+    def _do() -> bool:
+        return _save_slot_to_history(
             state,
             slot,
             messages,
@@ -2866,7 +3057,7 @@ async def save_slot_off_loop(
     if loop is None:
         if best_effort:
             try:
-                _do()
+                return _do()
             except Exception:  # noqa: BLE001 - best-effort durable copy
                 # A swallowed failure must NOT be silently final: mark the slot
                 # dirty so the periodic flush retries the write. Metadata-only
@@ -2878,12 +3069,11 @@ async def save_slot_off_loop(
                 logger.warning(
                     "save_slot_off_loop: inline save failed slot=%s", slot.key, exc_info=True
                 )
-            return
-        _do()
-        return
+                return True
+        return _do()
     if best_effort:
         try:
-            await loop.run_in_executor(None, _do)
+            return await loop.run_in_executor(None, _do)
         except Exception:  # noqa: BLE001 - best-effort durable copy
             # See the inline branch above: re-arm the periodic flush so a
             # swallowed metadata/message save is retried rather than lost.
@@ -2891,10 +3081,10 @@ async def save_slot_off_loop(
             logger.warning(
                 "save_slot_off_loop: offloaded save failed slot=%s", slot.key, exc_info=True
             )
-        return
+            return True
     # Non-best-effort: propagate so the caller can roll back (do NOT remove the
     # session until the durable write is confirmed).
-    await loop.run_in_executor(None, _do)
+    return await loop.run_in_executor(None, _do)
 
 
 def _build_history_prefix(slot: _ChatSlot) -> str:

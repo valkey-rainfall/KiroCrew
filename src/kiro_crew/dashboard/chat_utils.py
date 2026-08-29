@@ -2105,9 +2105,21 @@ TRANSIENT_RETRY_KIND = "transient_retry"
 SUBAGENT_COMPLETION_KIND = "subagent_completion"
 CRON_NOTIFICATION_KIND = "cron_notification"
 
+#: Structural queue-entry kind for external session injection (bus daemon,
+#: internal orchestrator).  Classified as a system injection so it drains
+#: alone, breaks user-message merges, keeps flowing during sub-agent runs,
+#: and never consumes the session-reset notice.  Canonical constant shared
+#: with ``session_inject.py`` via this module.
+EXTERNAL_INJECT_KIND = "external_inject"
+
 #: All system-injection kinds (for set-membership checks).
 _SYSTEM_INJECTION_KINDS = frozenset(
-    (SUBAGENT_COMPLETION_KIND, CRON_NOTIFICATION_KIND, SYNTHETIC_RECOVERY_KIND)
+    (
+        SUBAGENT_COMPLETION_KIND,
+        CRON_NOTIFICATION_KIND,
+        SYNTHETIC_RECOVERY_KIND,
+        EXTERNAL_INJECT_KIND,
+    )
 )
 
 

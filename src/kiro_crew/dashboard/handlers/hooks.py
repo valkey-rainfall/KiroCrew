@@ -841,15 +841,27 @@ async def api_hooks_agent(request: web.Request) -> web.Response:
         return web.json_response({"error": "timeoutSeconds must be an integer", "code": "timeout_not_an_integer"}, status=400)
 
     # --- Completion callback (optional, loopback-only) ---
-    callback_url = body.get("callbackUrl") or None
-    callback_token = body.get("callbackToken") or None
-    callback_context = body.get("callbackContext") or None
-    if callback_url is not None:
-        if not isinstance(callback_url, str):
-            return web.json_response(
-                {"error": "callbackUrl must be a string", "code": "callback_url_not_a_string"},
-                status=400,
-            )
+    callback_url = body.get("callbackUrl")
+    callback_token = body.get("callbackToken")
+    callback_context = body.get("callbackContext")
+    if callback_url is not None and not isinstance(callback_url, str):
+        return web.json_response(
+            {"error": "callbackUrl must be a string", "code": "callback_url_not_a_string"},
+            status=400,
+        )
+    if callback_token is not None and not isinstance(callback_token, str):
+        return web.json_response(
+            {"error": "callbackToken must be a string", "code": "callback_token_not_a_string"},
+            status=400,
+        )
+    if callback_context is not None and not isinstance(callback_context, str):
+        return web.json_response(
+            {"error": "callbackContext must be a string", "code": "callback_context_not_a_string"},
+            status=400,
+        )
+    # Preserve the original optional-field behavior: an empty URL disables the
+    # callback, but every non-string value (including falsy values) is rejected.
+    if callback_url:
         from urllib.parse import urlparse as _cb_urlparse
 
         try:
@@ -864,16 +876,6 @@ async def api_hooks_agent(request: web.Request) -> web.Response:
                 {"error": "callbackUrl must be http on loopback", "code": "callback_url_not_loopback"},
                 status=400,
             )
-    if callback_token is not None and not isinstance(callback_token, str):
-        return web.json_response(
-            {"error": "callbackToken must be a string", "code": "callback_token_not_a_string"},
-            status=400,
-        )
-    if callback_context is not None and not isinstance(callback_context, str):
-        return web.json_response(
-            {"error": "callbackContext must be a string", "code": "callback_context_not_a_string"},
-            status=400,
-        )
 
     mapped_agent = str(source_entry.get("agent") or "") if source_entry else ""
     if mapped_agent and requested_agent and requested_agent != mapped_agent:
@@ -1314,8 +1316,9 @@ def _post_completion_callback(
             "outcome": outcome,
             "resultText": _truncate_utf8(result_text, _CALLBACK_RESULT_MAX_BYTES),
             "callbackContext": context,
-        }
-    ).encode()
+        },
+        ensure_ascii=False,
+    ).encode("utf-8")
     req = urllib.request.Request(url, data=payload, method="POST")
     req.add_header("Content-Type", "application/json")
     if token:

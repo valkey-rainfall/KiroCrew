@@ -792,13 +792,16 @@ class TestCallbackResultTruncationBytes:
     """The completion callback truncates result by UTF-8 bytes, not chars."""
 
     def test_multibyte_result_truncated_by_bytes(self):
-        """Result with multibyte chars is capped at _CALLBACK_RESULT_MAX_BYTES bytes."""
+        """Result and wire payload remain bounded for multibyte text."""
         received: list[dict] = []
+        wire_payloads: list[bytes] = []
 
         class Handler(BaseHTTPRequestHandler):
             def do_POST(self):
                 length = int(self.headers.get("Content-Length", 0))
-                received.append(json.loads(self.rfile.read(length)))
+                wire_payload = self.rfile.read(length)
+                wire_payloads.append(wire_payload)
+                received.append(json.loads(wire_payload))
                 self.send_response(200)
                 self.end_headers()
                 self.wfile.write(b"ok")
@@ -823,8 +826,57 @@ class TestCallbackResultTruncationBytes:
         assert len(received) == 1
         result_text = received[0]["resultText"]
         assert len(result_text.encode("utf-8")) <= H._CALLBACK_RESULT_MAX_BYTES
-        # Should be strictly fewer chars than the byte limit since each char is 3 bytes
+        # Should be strictly fewer chars than the byte limit since each char is 3 bytes.
         assert len(result_text) < H._CALLBACK_RESULT_MAX_BYTES
+        # Non-ASCII text must be emitted as UTF-8, not expanded into JSON \uXXXX
+        # escapes that defeat the intended wire-size bound.
+        empty_payload = json.dumps(
+            {
+                "sessionKey": "hook:k",
+                "outcome": "completed",
+                "resultText": "",
+                "callbackContext": None,
+            },
+            ensure_ascii=False,
+        ).encode("utf-8")
+        assert len(wire_payloads) == 1
+        assert len(wire_payloads[0]) <= len(empty_payload) + H._CALLBACK_RESULT_MAX_BYTES
+        assert b"\\u65e5" not in wire_payloads[0]
+
+
+# ── Hardening: falsy callback-field type validation ──
+
+
+class TestFalsyCallbackFieldValidation:
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("field", "value", "code"),
+        [
+            ("callbackUrl", 0, "callback_url_not_a_string"),
+            ("callbackToken", False, "callback_token_not_a_string"),
+            ("callbackContext", [], "callback_context_not_a_string"),
+            ("callbackContext", {}, "callback_context_not_a_string"),
+        ],
+    )
+    async def test_rejects_falsy_non_string_fields(self, wired, field, value, code):
+        raw, secret, _entry = _enable_webhooks(wired)
+        body = {
+            "message": "hello",
+            "sessionKey": "hook:falsy-field",
+            "callbackUrl": "http://127.0.0.1:9999/cb",
+            field: value,
+        }
+        req = _req(
+            "POST",
+            "/api/hooks/agent",
+            body=body,
+            headers={"Authorization": f"Bearer {raw}"},
+            sign_with=secret,
+        )
+        resp = await H.api_hooks_agent(req)
+        assert resp.status == 400
+        data = await _payload(resp)
+        assert data["code"] == code
 
 
 # ── Hardening: callbackContext validation ──

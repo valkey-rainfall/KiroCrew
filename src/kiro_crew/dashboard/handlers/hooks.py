@@ -8,6 +8,8 @@ import json
 import logging
 import os
 import time
+import urllib.error
+import urllib.request
 from pathlib import Path
 
 import aiohttp
@@ -867,6 +869,11 @@ async def api_hooks_agent(request: web.Request) -> web.Response:
             {"error": "callbackToken must be a string", "code": "callback_token_not_a_string"},
             status=400,
         )
+    if callback_context is not None and not isinstance(callback_context, str):
+        return web.json_response(
+            {"error": "callbackContext must be a string", "code": "callback_context_not_a_string"},
+            status=400,
+        )
 
     mapped_agent = str(source_entry.get("agent") or "") if source_entry else ""
     if mapped_agent and requested_agent and requested_agent != mapped_agent:
@@ -1250,6 +1257,33 @@ _CALLBACK_RESULT_MAX_BYTES = 65_536
 _CALLBACK_TIMEOUT_SECS = 5
 
 
+class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
+    """Block all HTTP redirects.
+
+    ``urllib.request.urlopen`` follows 3xx redirects by default, so a
+    loopback callback URL could 302 to a non-loopback destination and defeat
+    the security boundary.  Raising on any redirect is simpler and more
+    robust than re-validating each hop.
+    """
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        raise urllib.error.HTTPError(
+            req.full_url, code, f"redirect to {newurl} blocked by policy", headers, fp
+        )
+
+
+def _truncate_utf8(text: str, max_bytes: int) -> str:
+    """Truncate *text* so its UTF-8 encoding is at most *max_bytes*.
+
+    Always returns a valid Python string (no partial code-point at the
+    boundary).  Pure-ASCII fast path avoids the encode/decode round-trip.
+    """
+    encoded = text.encode("utf-8")
+    if len(encoded) <= max_bytes:
+        return text
+    return encoded[:max_bytes].decode("utf-8", errors="ignore")
+
+
 def _post_completion_callback(
     url: str,
     token: str | None,
@@ -1264,27 +1298,32 @@ def _post_completion_callback(
     affects the turn. Runs in a thread via ``asyncio.to_thread`` so it cannot
     block the event loop.
     """
-    import urllib.request as _rq
     from urllib.parse import urlparse as _up
 
-    # Defense-in-depth: re-check loopback even though the caller validated.
+    # Defense-in-depth: re-check scheme AND loopback even though the caller
+    # validated.  Both are required: a bare hostname check would accept
+    # ``https://127.0.0.1`` and a bare scheme check would accept
+    # ``http://evil.com``.
     parsed = _up(url)
-    if parsed.hostname not in ("127.0.0.1", "localhost", "::1"):
-        raise ValueError("callbackUrl must be loopback")
+    if parsed.scheme != "http" or parsed.hostname not in ("127.0.0.1", "localhost", "::1"):
+        raise ValueError("callbackUrl must be http on loopback")
 
     payload = json.dumps(
         {
             "sessionKey": session_key,
             "outcome": outcome,
-            "resultText": result_text[:_CALLBACK_RESULT_MAX_BYTES],
+            "resultText": _truncate_utf8(result_text, _CALLBACK_RESULT_MAX_BYTES),
             "callbackContext": context,
         }
     ).encode()
-    req = _rq.Request(url, data=payload, method="POST")
+    req = urllib.request.Request(url, data=payload, method="POST")
     req.add_header("Content-Type", "application/json")
     if token:
         req.add_header("Authorization", f"Bearer {token}")
-    with _rq.urlopen(req, timeout=_CALLBACK_TIMEOUT_SECS) as resp:
+    # Use an opener that refuses all redirects: a loopback server that 302s
+    # externally must not leak the payload (or the auth header) off-host.
+    opener = urllib.request.build_opener(_NoRedirectHandler)
+    with opener.open(req, timeout=_CALLBACK_TIMEOUT_SECS) as resp:
         resp.read(64)
 
 

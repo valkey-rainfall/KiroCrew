@@ -838,6 +838,36 @@ async def api_hooks_agent(request: web.Request) -> web.Response:
     except (ValueError, TypeError):
         return web.json_response({"error": "timeoutSeconds must be an integer", "code": "timeout_not_an_integer"}, status=400)
 
+    # --- Completion callback (optional, loopback-only) ---
+    callback_url = body.get("callbackUrl") or None
+    callback_token = body.get("callbackToken") or None
+    callback_context = body.get("callbackContext") or None
+    if callback_url is not None:
+        if not isinstance(callback_url, str):
+            return web.json_response(
+                {"error": "callbackUrl must be a string", "code": "callback_url_not_a_string"},
+                status=400,
+            )
+        from urllib.parse import urlparse as _cb_urlparse
+
+        try:
+            _cb = _cb_urlparse(callback_url)
+        except Exception:
+            return web.json_response(
+                {"error": "invalid callbackUrl", "code": "callback_url_invalid"},
+                status=400,
+            )
+        if _cb.scheme != "http" or _cb.hostname not in ("127.0.0.1", "localhost", "::1"):
+            return web.json_response(
+                {"error": "callbackUrl must be http on loopback", "code": "callback_url_not_loopback"},
+                status=400,
+            )
+    if callback_token is not None and not isinstance(callback_token, str):
+        return web.json_response(
+            {"error": "callbackToken must be a string", "code": "callback_token_not_a_string"},
+            status=400,
+        )
+
     mapped_agent = str(source_entry.get("agent") or "") if source_entry else ""
     if mapped_agent and requested_agent and requested_agent != mapped_agent:
         _sel().log_api_access(
@@ -982,6 +1012,9 @@ async def api_hooks_agent(request: web.Request) -> web.Response:
                 deliver,
                 timeout_secs,
                 token_id=token_id,
+                callback_url=callback_url,
+                callback_token=callback_token,
+                callback_context=callback_context,
             )
         )
     except BaseException:
@@ -1066,6 +1099,9 @@ async def _run_hook_agent(
     deliver: bool,
     timeout_secs: int,
     token_id: str | None = None,
+    callback_url: str | None = None,
+    callback_token: str | None = None,
+    callback_context: str | None = None,
 ) -> None:
     """Execute a webhook-triggered agent turn in an ephemeral session.
 
@@ -1157,6 +1193,26 @@ async def _run_hook_agent(
                     logger.exception("Hook agent: Slack delivery failed")
 
     delivered = bool(destinations)
+
+    # --- Completion callback (best-effort, never fails the turn) ---
+    if callback_url:
+        cb_text = result_text
+        if cb_text:
+            cb_text, _ = redact_exfiltration_urls(cb_text)
+            cb_text, _ = redact_credentials(cb_text)
+        try:
+            await asyncio.to_thread(
+                _post_completion_callback,
+                callback_url,
+                callback_token,
+                callback_context,
+                session_key,
+                outcome,
+                cb_text,
+            )
+        except Exception:
+            logger.exception("Hook completion callback failed: %s", session_key)
+
     if outcome == "completed" and not detail:
         if not deliver or not result_text:
             detail = "No result to deliver"
@@ -1186,6 +1242,50 @@ async def _run_hook_agent(
         downstream_service="slack" if "Slack DM" in destinations else "internal",
     )
     logger.info("Hook agent %s: %s (%d chars)", outcome, session_key, len(result_text))
+
+
+# Maximum result bytes sent in a completion callback payload.
+_CALLBACK_RESULT_MAX_BYTES = 65_536
+# HTTP timeout for completion callback POST.
+_CALLBACK_TIMEOUT_SECS = 5
+
+
+def _post_completion_callback(
+    url: str,
+    token: str | None,
+    context: str | None,
+    session_key: str,
+    outcome: str,
+    result_text: str,
+) -> None:
+    """POST the finished hook turn's outcome to a loopback callback URL.
+
+    Best-effort by design: any failure is logged by the caller and never
+    affects the turn. Runs in a thread via ``asyncio.to_thread`` so it cannot
+    block the event loop.
+    """
+    import urllib.request as _rq
+    from urllib.parse import urlparse as _up
+
+    # Defense-in-depth: re-check loopback even though the caller validated.
+    parsed = _up(url)
+    if parsed.hostname not in ("127.0.0.1", "localhost", "::1"):
+        raise ValueError("callbackUrl must be loopback")
+
+    payload = json.dumps(
+        {
+            "sessionKey": session_key,
+            "outcome": outcome,
+            "resultText": result_text[:_CALLBACK_RESULT_MAX_BYTES],
+            "callbackContext": context,
+        }
+    ).encode()
+    req = _rq.Request(url, data=payload, method="POST")
+    req.add_header("Content-Type", "application/json")
+    if token:
+        req.add_header("Authorization", f"Bearer {token}")
+    with _rq.urlopen(req, timeout=_CALLBACK_TIMEOUT_SECS) as resp:
+        resp.read(64)
 
 
 # ── Webhook management API (dashboard-authed) ──

@@ -669,6 +669,59 @@ describe('appendSlotMessage steer reconcile', () => {
     expect(state.messages.filter(m => m.role === 'user')[1].meta?.optimistic).toBeUndefined()
   })
 
+  it('reconciles by sendId when both echo and bubble carry one, over any content drift (#6075)', () => {
+    let state = { ...initial, activeSlot: 'A', messages: [] as ChatMessage[] }
+    state = reducer(state, appendMessage({ role: 'user', content: 'raw with secret AKIA123', cls: 'msg msg-u', ts: 't1', meta: { steer: true, optimistic: true, sendId: 'sid-1' } }))
+    state = reducer(state, appendSlotMessage({ slot: 'A', message: { role: 'user', content: 'raw with secret [REDACTED]', cls: 'msg msg-u', ts: 't2', meta: { steer: true, sendId: 'sid-1' } } }))
+    const users = state.messages.filter(m => m.role === 'user')
+    expect(users).toHaveLength(1)
+    expect(users[0].meta?.optimistic).toBeUndefined()
+    expect(users[0].content).toBe('raw with secret [REDACTED]')
+  })
+
+  it('an id-carrying echo never consumes a bubble with a DIFFERENT sendId (#6075)', () => {
+    // Another tab steered too: its echo must not eat this tab's pending
+    // bubble, even when the texts coincide. The foreign echo inserts its own
+    // row; this tab's bubble stays optimistic until ITS echo arrives.
+    let state = { ...initial, activeSlot: 'A', messages: [] as ChatMessage[] }
+    state = reducer(state, appendMessage({ role: 'user', content: 'same text', cls: 'msg msg-u', ts: 't1', meta: { steer: true, optimistic: true, sendId: 'sid-mine' } }))
+    state = reducer(state, appendSlotMessage({ slot: 'A', message: { role: 'user', content: 'same text', cls: 'msg msg-u', ts: 't2', meta: { steer: true, sendId: 'sid-theirs' } } }))
+    const users = state.messages.filter(m => m.role === 'user')
+    expect(users).toHaveLength(2)
+    expect(users[0].meta?.optimistic).toBe(true)
+    expect(users[0].meta?.sendId).toBe('sid-mine')
+  })
+
+  it('a delayed echo after the refresh already installed the persisted row inserts nothing (#6075)', () => {
+    // chat_done fires a transcript refresh that can replace the optimistic
+    // bubble with the persisted steer row BEFORE the steer_push echo is
+    // processed. The id-matched non-optimistic row proves the echo is a
+    // redelivery: inserting would render a duplicate steer card (and
+    // finalize-on-steer could freeze an unrelated live stream below it).
+    let state = { ...initial, activeSlot: 'A', messages: [] as ChatMessage[] }
+    state = reducer(state, appendSlotMessage({ slot: 'A', message: { role: 'user', content: 'check X', cls: 'msg msg-u', ts: 't3', meta: { steer: true, sendId: 'sid-dup', mid: 'm-1' } } }))
+    state = reducer(state, updateStreamingMessage('post-steer stream'))
+    const before = state.messages.length
+    state = reducer(state, appendSlotMessage({ slot: 'A', message: { role: 'user', content: 'check X', cls: 'msg msg-u', ts: 't3', meta: { steer: true, sendId: 'sid-dup' } } }))
+    expect(state.messages).toHaveLength(before)
+    expect(state.messages.filter(m => m.role === 'user')).toHaveLength(1)
+    // The live post-steer stream was not frozen by the redelivered echo.
+    expect(state.messages.some(m => m.role === 'streaming')).toBe(true)
+  })
+
+  it('an id-less echo still reconciles an id-carrying bubble (older gateway strips the id)', () => {
+    // Mixed versions: a new frontend against an older gateway gets echoes
+    // without sendId. An id-less echo cannot exclude an id-carrying bubble —
+    // content/recency matching must still reconcile it, or every steer on
+    // that pairing renders a duplicate card.
+    let state = { ...initial, activeSlot: 'A', messages: [] as ChatMessage[] }
+    state = reducer(state, appendMessage({ role: 'user', content: 'steered text', cls: 'msg msg-u', ts: 't1', meta: { steer: true, optimistic: true, sendId: 'sid-new-client' } }))
+    state = reducer(state, appendSlotMessage({ slot: 'A', message: { role: 'user', content: 'steered text', cls: 'msg msg-u', ts: 't2', meta: { steer: true } } }))
+    const users = state.messages.filter(m => m.role === 'user')
+    expect(users).toHaveLength(1)
+    expect(users[0].meta?.optimistic).toBeUndefined()
+  })
+
   it('does not reconcile into an unrelated non-steer optimistic user message', () => {
     // A plain queued/optimistic user message (no meta.steer) with different
     // content must NOT swallow a steer echo — the echo appends instead.

@@ -182,6 +182,9 @@ from kiro_crew.dashboard.handlers.hooks import (  # noqa: E402, F401
     api_webhooks,
     api_webhooks_switch,
 )
+from kiro_crew.dashboard.session_inject import (  # noqa: E402, F401
+    api_session_inject,
+)
 from kiro_crew.dashboard.handlers.kiro_prerequisite import (  # noqa: E402, F401
     api_kiro_prerequisite_repair_specs,
     api_kiro_prerequisite_status,

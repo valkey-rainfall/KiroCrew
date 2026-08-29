@@ -624,6 +624,30 @@ class TestCallbackFailureRedelivery:
         assert "callbackToken" not in serialized
         assert "callbackContext" not in serialized
 
+    def test_api_closure_records_terminal_under_delivery_key(self):
+        """The queue closure must update dedupe using the bus delivery key."""
+        state, slot = _make_state_with_slot(running=True)
+        body = {
+            "session_key": "chat-1",
+            "message": "hello",
+            "delivery_key": "dk-from-api",
+            "callbackUrl": "http://127.0.0.1:9999/cb",
+        }
+        resp = asyncio.run(api_session_inject(_request(state, body)))
+        assert _body(resp)["status"] == "queued"
+        callback = slot._queue[0]["_on_turn_complete"]
+
+        with patch(
+            "kiro_crew.dashboard.completion_callback.post_completion_callback",
+            side_effect=ConnectionRefusedError("daemon down"),
+        ):
+            asyncio.run(callback("completed", "terminal result"))
+
+        entry = _dedupe_check("chat-1", "dk-from-api")
+        assert entry is not None
+        assert entry["outcome"] == "completed"
+        assert entry["resultText"] == "terminal result"
+
     def test_duplicate_replay_on_redelivery_with_callback(self):
         """A duplicate with terminal completion + new callback → replay."""
         state, slot = _make_state_with_slot(running=True)

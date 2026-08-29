@@ -212,6 +212,7 @@ def _build_turn_complete_callback(
     if target is None:
         return  # Should never happen; defensive.
 
+    delivery_key = target.get("meta", {}).get("delivery_key")
     _fired: list[bool] = [False]
 
     async def _on_turn_complete(outcome: str, result_text: str) -> None:
@@ -236,7 +237,8 @@ def _build_turn_complete_callback(
         # Record terminal completion BEFORE transport attempt.
         # On failure the bus entry remains pending; redelivery can
         # replay from the stored terminal without re-running the turn.
-        dedupe_record_terminal(session_key, qid, outcome, cb_text)
+        if isinstance(delivery_key, str) and delivery_key:
+            dedupe_record_terminal(session_key, delivery_key, outcome, cb_text)
 
         try:
             await asyncio.to_thread(
@@ -252,7 +254,7 @@ def _build_turn_complete_callback(
             logger.exception(
                 "Inject completion callback failed: session=%s delivery_key=%s",
                 session_key,
-                qid,
+                delivery_key or "unknown",
             )
 
     target["_on_turn_complete"] = _on_turn_complete

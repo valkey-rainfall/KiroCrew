@@ -84,6 +84,14 @@ async def _payload(resp):
     return json.loads(resp.body.decode("utf-8"))
 
 
+def _discard_background_task(coro):
+    """Close a mocked hook coroutine and return a task-shaped test double."""
+    coro.close()
+    task = MagicMock()
+    task.add_done_callback = MagicMock()
+    return task
+
+
 # ── Validation tests ──
 
 
@@ -185,9 +193,7 @@ class TestCallbackValidation:
         # Mock _run_hook_agent to avoid actually running the agent
         with patch.object(H, "_run_hook_agent", new_callable=AsyncMock) as mock_run:
             mock_run.return_value = None
-            with patch("asyncio.create_task") as mock_ct:
-                mock_ct.return_value = MagicMock()
-                mock_ct.return_value.add_done_callback = MagicMock()
+            with patch("asyncio.create_task", side_effect=_discard_background_task):
                 resp = await H.api_hooks_agent(req)
 
         assert resp.status == 200
@@ -208,9 +214,7 @@ class TestCallbackValidation:
             headers={"Authorization": f"Bearer {raw}"},
             sign_with=secret,
         )
-        with patch("asyncio.create_task") as mock_ct:
-            mock_ct.return_value = MagicMock()
-            mock_ct.return_value.add_done_callback = MagicMock()
+        with patch("asyncio.create_task", side_effect=_discard_background_task):
             resp = await H.api_hooks_agent(req)
         assert resp.status == 200
 
@@ -228,9 +232,7 @@ class TestCallbackValidation:
             headers={"Authorization": f"Bearer {raw}"},
             sign_with=secret,
         )
-        with patch("asyncio.create_task") as mock_ct:
-            mock_ct.return_value = MagicMock()
-            mock_ct.return_value.add_done_callback = MagicMock()
+        with patch("asyncio.create_task", side_effect=_discard_background_task):
             resp = await H.api_hooks_agent(req)
         assert resp.status == 200
 
@@ -250,9 +252,7 @@ class TestCallbackBackwardCompat:
             headers={"Authorization": f"Bearer {raw}"},
             sign_with=secret,
         )
-        with patch("asyncio.create_task") as mock_ct:
-            mock_ct.return_value = MagicMock()
-            mock_ct.return_value.add_done_callback = MagicMock()
+        with patch("asyncio.create_task", side_effect=_discard_background_task):
             resp = await H.api_hooks_agent(req)
         assert resp.status == 200
         data = await _payload(resp)
@@ -962,9 +962,7 @@ class TestCallbackContextValidation:
             headers={"Authorization": f"Bearer {raw}"},
             sign_with=secret,
         )
-        with patch("asyncio.create_task") as mock_ct:
-            mock_ct.return_value = MagicMock()
-            mock_ct.return_value.add_done_callback = MagicMock()
+        with patch("asyncio.create_task", side_effect=_discard_background_task):
             resp = await H.api_hooks_agent(req)
         assert resp.status == 200
 
@@ -984,8 +982,6 @@ class TestCallbackContextValidation:
             headers={"Authorization": f"Bearer {raw}"},
             sign_with=secret,
         )
-        with patch("asyncio.create_task") as mock_ct:
-            mock_ct.return_value = MagicMock()
-            mock_ct.return_value.add_done_callback = MagicMock()
+        with patch("asyncio.create_task", side_effect=_discard_background_task):
             resp = await H.api_hooks_agent(req)
         assert resp.status == 200

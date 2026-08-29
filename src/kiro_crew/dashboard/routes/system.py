@@ -147,6 +147,9 @@ def register(app: web.Application) -> None:
     # Webhook hooks (external triggers)
     app.router.add_post("/api/hooks/agent", handlers.api_hooks_agent)
 
+    # Session injection (internal, trusted callers only)
+    app.router.add_post("/api/internal/session-inject", handlers.api_session_inject)
+
     # App Platform
     register_app_routes(app)
 

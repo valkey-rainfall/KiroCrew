@@ -254,6 +254,7 @@ from kiro_crew.dashboard.chat_utils import (  # noqa: E402
     _PROMISE_ONLY_CONTINUE_MSG,
     _SYNTHETIC_RECOVERY_MSGS,
     CRON_NOTIFICATION_KIND,
+    EXTERNAL_INJECT_KIND,
     SUBAGENT_COMPLETION_KIND,
     SYNTHETIC_RECOVERY_KIND,
     TRANSIENT_RETRY_KIND,
@@ -4147,7 +4148,10 @@ async def _start_next_queued_turn(state: DashboardState, slot: _ChatSlot) -> boo
     next_msg, _ = redact_credentials(next_msg)
     is_cron = next_msg.startswith(CRON_NOTIFY_PREFIX)
     is_subagent = next_msg.startswith(SUBAGENT_COMPLETION_PREFIXES)
-    if not (is_cron or is_subagent or is_recovery):
+    is_external_inject = any(
+        item.get("kind") == EXTERNAL_INJECT_KIND for item in consumed
+    )
+    if not (is_cron or is_subagent or is_recovery or is_external_inject):
         slot._pending_synthesis = False
     match = CRON_NOTIFY_RE.match(next_msg) if is_cron else None
     cron_label = match.group(1) if match else "cron"
@@ -4155,7 +4159,7 @@ async def _start_next_queued_turn(state: DashboardState, slot: _ChatSlot) -> boo
     cron_label, _ = redact_credentials(cron_label)
     if is_subagent:
         row_role = "subagent"
-    elif is_cron or is_recovery:
+    elif is_cron or is_recovery or is_external_inject:
         row_role = "inject"
     else:
         row_role = "user"
@@ -4163,7 +4167,7 @@ async def _start_next_queued_turn(state: DashboardState, slot: _ChatSlot) -> boo
         # A cron row's `cls` slot carries a JSON payload, not a CSS class name:
         # `cronLabel` is structured data the frontend reads off the row.
         row_cls = json.dumps({"cronLabel": cron_label})
-    elif is_recovery:
+    elif is_recovery or is_external_inject:
         row_cls = "msg msg-inject"
     else:
         row_cls = "msg msg-u"
@@ -4195,7 +4199,8 @@ async def _start_next_queued_turn(state: DashboardState, slot: _ChatSlot) -> boo
     _revalidated_ids = [
         item["id"]
         for item in consumed
-        if item.get("kind") not in (CRON_NOTIFICATION_KIND, SUBAGENT_COMPLETION_KIND)
+        if item.get("kind")
+        not in (CRON_NOTIFICATION_KIND, SUBAGENT_COMPLETION_KIND, EXTERNAL_INJECT_KIND)
     ]
     if _revalidated_ids:
         audit_queued_allow(slot, _revalidated_ids)
@@ -4243,6 +4248,8 @@ async def _start_next_queued_turn(state: DashboardState, slot: _ChatSlot) -> boo
     if row_role == "inject":
         if is_cron:
             _inject_kind = "cron"
+        elif is_external_inject:
+            _inject_kind = "external"
         elif synthetic_payload:
             _inject_kind = "recovery"
         else:
@@ -4250,6 +4257,8 @@ async def _start_next_queued_turn(state: DashboardState, slot: _ChatSlot) -> boo
         _inject_meta: dict = {"injectKind": _inject_kind}
         if is_cron:
             _inject_meta["cronLabel"] = cron_label
+        # Carry through the external inject's durable provenance so the row
+        # persists source_tag and delivery_key from the queue entry meta.
         _drained_meta.update(_inject_meta)
     slot.append(
         row_role,

@@ -4,23 +4,24 @@ Provides a gateway primitive that lets a trusted local/internal process
 submit a message to an EXISTING dashboard session by exact session key.
 
 Semantics:
-- If the session is idle, start the next turn through the same path as a
-  user message (``spawn_guarded_turn`` + ``_run_chat``).
+- If the session is idle, enqueue then call ``_start_next_queued_turn`` —
+  the same canonical drain path used by every other queue producer.
 - If the session has an active turn, enqueue FIFO and let
   ``_start_next_queued_turn`` drain it after the active turn completes.
   NEVER interrupt, cancel, reset, or release the active session.
-- Deduplicate on a caller-supplied opaque ``delivery_key`` so retries /
-  redeliveries do not create duplicate turns.
+- Deduplicate on caller-supplied opaque ``delivery_key`` SCOPED TO the
+  target ``session_key``.  A key is NOT consumed on session_not_found,
+  queue_full, or error — a later retry may become valid.  A duplicate is
+  returned as idempotent 2xx with the original status echoed.
 - Return explicit machine-readable statuses: ``started``, ``queued``,
-  ``duplicate``, ``session_not_found``.
+  ``duplicate``, ``session_not_found``, ``queue_full``.
 
 Authentication: X-Internal-Secret only (loopback + local secret). This
 endpoint is added to ``_STRICT_INTERNAL_API_PATHS`` in ``server.py``.
 
-This module is independent of ``feature/hook-completion-callback``. It
-exports a ``SESSION_INJECT_RESULT_HOOK`` event name that a future
-completion callback feature can subscribe to without coupling the two
-branches.
+Completion integration is pending: delivery_key and source metadata on
+the persisted row are the composition seam for a future callback
+feature.
 """
 
 from __future__ import annotations
@@ -33,6 +34,7 @@ from typing import Any
 
 from aiohttp import web
 
+from kiro_crew.dashboard.chat_utils import EXTERNAL_INJECT_KIND
 from kiro_crew.dashboard.state import DashboardState
 from kiro_crew.security import redact_credentials, redact_exfiltration_urls
 from kiro_crew.validation import sanitize_string
@@ -41,36 +43,34 @@ logger = logging.getLogger(__name__)
 
 # ── Constants ──
 
-# Maximum message size (bytes of the string, not the body).
-INJECT_MESSAGE_MAX_LEN = 50_000
+# Maximum message size — measured in UTF-8 BYTES, not Python chars.
+INJECT_MESSAGE_MAX_BYTES = 65_000
 
 # Maximum items in the per-session queue before overflow rejection.
-# Matches the existing slot queue contract (capped at 50 rows per AGENTS.md).
+# Matches the existing slot queue contract.
 INJECT_QUEUE_DEPTH_MAX = 50
 
-# Maximum body size for the endpoint (compact JSON envelope only).
+# Maximum raw HTTP body size (bytes).  Enforced by reading at most this
+# many bytes before JSON-parsing, so an unbounded POST cannot OOM the
+# gateway even if Content-Length lies.
 INJECT_BODY_MAX_BYTES = 128 * 1024
+
+# Maximum length for source_tag and delivery_key.
+_SOURCE_TAG_MAX_LEN = 128
+_DELIVERY_KEY_MAX_LEN = 256
 
 # Dedupe window: delivery keys older than this are evicted.
 _DEDUPE_TTL_SECS = 3600  # 1 hour
 
-# Maximum number of delivery keys tracked across all sessions.
+# Maximum number of delivery keys tracked.
 _DEDUPE_MAX_ENTRIES = 4096
-
-# ── Event name for composition with completion-callback ──
-
-# A completion-callback feature can subscribe to this event name to learn
-# when an injected turn finishes. The event carries the session_key and
-# delivery_key so the caller can correlate. This module does NOT emit the
-# event — that is the callback feature's responsibility, wired at the
-# turn-completion seam in _run_chat or a done-callback on the turn task.
-SESSION_INJECT_RESULT_HOOK = "session_inject.turn_complete"
 
 # ── Dedupe store ──
 
-# OrderedDict keyed by delivery_key -> {status, session_key, ts}
-# Oldest entries evicted when size exceeds _DEDUPE_MAX_ENTRIES or TTL.
-_dedupe_registry: collections.OrderedDict[str, dict[str, Any]] = collections.OrderedDict()
+# OrderedDict keyed by (session_key, delivery_key) -> {status, ts}
+_dedupe_registry: collections.OrderedDict[tuple[str, str], dict[str, Any]] = (
+    collections.OrderedDict()
+)
 
 
 def _dedupe_prune() -> None:
@@ -86,22 +86,21 @@ def _dedupe_prune() -> None:
         _dedupe_registry.popitem(last=False)
 
 
-def _dedupe_check(delivery_key: str) -> dict[str, Any] | None:
-    """Return the prior result for *delivery_key*, or None if unseen."""
+def _dedupe_check(session_key: str, delivery_key: str) -> dict[str, Any] | None:
+    """Return the prior result for *(session_key, delivery_key)*, or None."""
     _dedupe_prune()
-    entry = _dedupe_registry.get(delivery_key)
+    entry = _dedupe_registry.get((session_key, delivery_key))
     if entry is None:
         return None
     # Refresh position (LRU)
-    _dedupe_registry.move_to_end(delivery_key)
+    _dedupe_registry.move_to_end((session_key, delivery_key))
     return entry
 
 
-def _dedupe_record(delivery_key: str, status: str, session_key: str) -> None:
-    """Record a delivery_key -> status mapping."""
-    _dedupe_registry[delivery_key] = {
+def _dedupe_record(session_key: str, delivery_key: str, status: str) -> None:
+    """Record a (session_key, delivery_key) -> status mapping."""
+    _dedupe_registry[(session_key, delivery_key)] = {
         "status": status,
-        "session_key": session_key,
         "_mono": time.monotonic(),
     }
     _dedupe_prune()
@@ -146,17 +145,35 @@ async def api_session_inject(request: web.Request) -> web.Response:
             delivery.
 
     Errors:
-        400: missing/invalid fields, message too long
+        400: missing/invalid fields, message too long, body too large
         404: session_not_found (no slot with that key)
-        409: duplicate (delivery_key already processed)
         429: queue_full (queue depth exceeds INJECT_QUEUE_DEPTH_MAX)
         500: unexpected internal error
     """
     state: DashboardState = request.app["state"]
 
-    # ── Parse body ──
+    # ── Enforce body size limit via bounded read ──
     try:
-        body = await request.json()
+        raw_body = await request.content.read(INJECT_BODY_MAX_BYTES + 1)
+    except Exception:
+        return web.json_response(
+            {"error": "failed to read request body", "code": "body_read_error"},
+            status=400,
+        )
+    if len(raw_body) > INJECT_BODY_MAX_BYTES:
+        return web.json_response(
+            {
+                "error": f"request body exceeds {INJECT_BODY_MAX_BYTES} bytes",
+                "code": "body_too_large",
+            },
+            status=400,
+        )
+
+    # ── Parse JSON from bounded bytes ──
+    import json as _json
+
+    try:
+        body = _json.loads(raw_body)
     except Exception:
         return web.json_response(
             {"error": "invalid JSON", "code": "invalid_json"},
@@ -188,10 +205,12 @@ async def api_session_inject(request: web.Request) -> web.Response:
             {"error": "message is required", "code": "message_required"},
             status=400,
         )
-    if len(message) > INJECT_MESSAGE_MAX_LEN:
+    # Enforce as actual UTF-8 bytes.
+    message_bytes = len(message.encode("utf-8"))
+    if message_bytes > INJECT_MESSAGE_MAX_BYTES:
         return web.json_response(
             {
-                "error": f"message exceeds {INJECT_MESSAGE_MAX_LEN} chars",
+                "error": f"message exceeds {INJECT_MESSAGE_MAX_BYTES} bytes",
                 "code": "message_too_long",
             },
             status=400,
@@ -204,16 +223,22 @@ async def api_session_inject(request: web.Request) -> web.Response:
             status=400,
         )
     delivery_key = delivery_key.strip()
-    if len(delivery_key) > 256:
+    if len(delivery_key) > _DELIVERY_KEY_MAX_LEN:
         return web.json_response(
-            {"error": "delivery_key exceeds 256 chars", "code": "delivery_key_too_long"},
+            {
+                "error": f"delivery_key exceeds {_DELIVERY_KEY_MAX_LEN} chars",
+                "code": "delivery_key_too_long",
+            },
             status=400,
         )
 
-    source_tag = sanitize_string(str(body.get("source_tag", "internal")))[:128]
+    raw_source_tag = body.get("source_tag", "internal")
+    if not isinstance(raw_source_tag, str):
+        raw_source_tag = "internal"
+    source_tag = sanitize_string(raw_source_tag)[:_SOURCE_TAG_MAX_LEN]
 
-    # ── Dedupe check ──
-    prior = _dedupe_check(delivery_key)
+    # ── Dedupe check (scoped by session_key) ──
+    prior = _dedupe_check(session_key, delivery_key)
     if prior is not None:
         _sel().log_api_access(
             caller="internal",
@@ -229,13 +254,13 @@ async def api_session_inject(request: web.Request) -> web.Response:
                 "delivery_key": delivery_key,
                 "original_status": prior["status"],
             },
-            status=409,
+            status=200,
         )
 
     # ── Find the target slot ──
     slot = state.get_slot(session_key)
     if slot is None:
-        _dedupe_record(delivery_key, "session_not_found", session_key)
+        # Do NOT record in dedupe — a later retry may find the session.
         _sel().log_api_access(
             caller="internal",
             operation="session_inject",
@@ -254,12 +279,15 @@ async def api_session_inject(request: web.Request) -> web.Response:
 
     # ── Queue overflow check ──
     if slot.queue_depth >= INJECT_QUEUE_DEPTH_MAX:
+        # Do NOT record in dedupe — a later retry may succeed.
         _sel().log_api_access(
             caller="internal",
             operation="session_inject",
             outcome="queue_full",
             source="internal",
-            resources=f"session={session_key};delivery_key={delivery_key};depth={slot.queue_depth}",
+            resources=(
+                f"session={session_key};delivery_key={delivery_key};" f"depth={slot.queue_depth}"
+            ),
         )
         return web.json_response(
             {
@@ -275,124 +303,81 @@ async def api_session_inject(request: web.Request) -> web.Response:
     safe_message, _ = redact_exfiltration_urls(message)
     safe_message, _ = redact_credentials(safe_message)
 
-    # ── Dispatch: idle → start turn, busy → enqueue ──
-    if slot.running:
-        # Session has an active turn — enqueue FIFO. The existing
-        # _start_next_queued_turn drains this after the turn completes.
-        qid = slot.queue_append(
-            message,
-            kind="session_inject",
-            meta={
-                "source_tag": source_tag,
-                "delivery_key": delivery_key,
-                "injected_at": datetime.now(timezone.utc).isoformat(),
-            },
-        )
-        _dedupe_record(delivery_key, "queued", session_key)
+    # ── Prefix with external-source header so the model knows provenance ──
+    model_message = f"[External injection via {source_tag}]\n{safe_message}"
 
-        # Broadcast the queued message to WS so the dashboard shows it.
-        state.broadcast_ws(
-            "queue_push",
-            {
-                "slot": slot.key,
-                "content": safe_message[:500],
-                "ts": datetime.now(timezone.utc).isoformat(),
-                "queue_id": qid,
-            },
-        )
+    inject_meta = {
+        "source_tag": source_tag,
+        "delivery_key": delivery_key,
+        "injected": True,
+        "injected_at": datetime.now(timezone.utc).isoformat(),
+        "injectKind": "external",
+    }
 
-        _sel().log_api_access(
-            caller="internal",
-            operation="session_inject",
-            outcome="queued",
-            source="internal",
-            resources=f"session={session_key};delivery_key={delivery_key};queue_id={qid}",
-        )
-        logger.info(
-            "Session inject queued: session=%s delivery_key=%s source=%s depth=%d",
-            session_key,
-            delivery_key,
-            source_tag,
-            slot.queue_depth,
-        )
-        return web.json_response(
-            {
-                "status": "queued",
-                "session_key": session_key,
-                "delivery_key": delivery_key,
-                "queue_depth": slot.queue_depth,
-            },
-        )
+    # ── Enqueue via the canonical queue path for BOTH idle and busy ──
+    qid = slot.queue_append(
+        model_message,
+        kind=EXTERNAL_INJECT_KIND,
+        meta=inject_meta,
+    )
 
-    # Session is idle — start a turn using the same primitives as user messages.
-    try:
-        from kiro_crew.dashboard.chat_runner import _run_chat
-        from kiro_crew.dashboard.turn_dispatch import spawn_guarded_turn
+    # Broadcast the queued message to WS so the dashboard shows it.
+    state.broadcast_ws(
+        "queue_push",
+        {
+            "slot": slot.key,
+            "content": safe_message[:500],
+            "ts": datetime.now(timezone.utc).isoformat(),
+            "queue_id": qid,
+        },
+    )
 
-        # Append user row so the agent sees the message in context.
-        # Tag it as an injected message, not a user-typed one.
-        slot.append(
-            "user",
-            message,
-            "msg msg-u",
-            meta={
-                "source_tag": source_tag,
-                "delivery_key": delivery_key,
-                "injected": True,
-            },
-        )
+    if not slot.running:
+        # Session is idle — drain the queue immediately via the canonical path.
+        try:
+            from kiro_crew.dashboard.chat_runner import _start_next_queued_turn
 
-        task = spawn_guarded_turn(
-            state,
-            slot,
-            state.run_background_turn(
-                slot,
-                _run_chat(
-                    state,
-                    slot,
-                    message,
-                    _directive_user_origin=False,
-                ),
-            ),
-        )
-        slot.task = task
-        state.push_slots_update()
+            started = await _start_next_queued_turn(state, slot)
+            if started:
+                status = "started"
+            else:
+                # Should not happen — we just enqueued. Treat as queued.
+                status = "queued"
+        except Exception:
+            logger.exception(
+                "Session inject failed to drain queue: session=%s delivery_key=%s",
+                session_key,
+                delivery_key,
+            )
+            # The message IS in the queue — it will be drained on the next
+            # turn completion. Do NOT remove it. Record as queued so a retry
+            # deduplicates correctly.
+            status = "queued"
+    else:
+        status = "queued"
 
-        _dedupe_record(delivery_key, "started", session_key)
+    _dedupe_record(session_key, delivery_key, status)
 
-        _sel().log_api_access(
-            caller="internal",
-            operation="session_inject",
-            outcome="started",
-            source="internal",
-            resources=f"session={session_key};delivery_key={delivery_key}",
-        )
-        logger.info(
-            "Session inject started: session=%s delivery_key=%s source=%s",
-            session_key,
-            delivery_key,
-            source_tag,
-        )
-        return web.json_response(
-            {
-                "status": "started",
-                "session_key": session_key,
-                "delivery_key": delivery_key,
-                "queue_depth": slot.queue_depth,
-            },
-        )
-    except Exception:
-        logger.exception(
-            "Session inject failed to start turn: session=%s delivery_key=%s",
-            session_key,
-            delivery_key,
-        )
-        return web.json_response(
-            {
-                "status": "error",
-                "session_key": session_key,
-                "delivery_key": delivery_key,
-                "error": "failed to start turn",
-            },
-            status=500,
-        )
+    _sel().log_api_access(
+        caller="internal",
+        operation="session_inject",
+        outcome=status,
+        source="internal",
+        resources=f"session={session_key};delivery_key={delivery_key};queue_id={qid}",
+    )
+    logger.info(
+        "Session inject %s: session=%s delivery_key=%s source=%s depth=%d",
+        status,
+        session_key,
+        delivery_key,
+        source_tag,
+        slot.queue_depth,
+    )
+    return web.json_response(
+        {
+            "status": status,
+            "session_key": session_key,
+            "delivery_key": delivery_key,
+            "queue_depth": slot.queue_depth,
+        },
+    )

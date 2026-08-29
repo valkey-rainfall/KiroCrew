@@ -19,13 +19,17 @@ Semantics:
 Authentication: X-Internal-Secret only (loopback + local secret). This
 endpoint is added to ``_STRICT_INTERNAL_API_PATHS`` in ``server.py``.
 
-Completion integration is pending: delivery_key and source metadata on
-the persisted row are the composition seam for a future callback
-feature.
+Completion callbacks: the caller may supply optional ``callbackUrl``,
+``callbackToken``, and ``callbackContext`` fields.  When present, a
+loopback-only POST fires exactly once after the injected message's
+eventual ``_run_chat`` turn completes, times out, stops, or errors.
+The callback closure is process-local on the queue entry and is lost
+on gateway restart; the bus entry remains unacked and redelivers.
 """
 
 from __future__ import annotations
 
+import asyncio
 import collections
 import logging
 import time
@@ -122,6 +126,63 @@ def _sel():
 
 
 # ── Handler ──
+
+
+def _build_turn_complete_callback(
+    slot: Any,
+    qid: str,
+    callback_url: str,
+    callback_token: str | None,
+    callback_context: str | None,
+    session_key: str,
+) -> None:
+    """Attach a ``_on_turn_complete`` closure to the queue entry *qid*.
+
+    The closure captures the callback secrets in a process-local scope.
+    It is plucked by ``_start_next_queued_turn`` when the entry drains
+    and threaded into ``_run_chat``'s finally block.  Fires exactly once.
+    """
+    # Walk the queue to find the entry we just appended.
+    target = None
+    for item in slot._queue:
+        if item.get("id") == qid:
+            target = item
+            break
+    if target is None:
+        return  # Should never happen; defensive.
+
+    _fired: list[bool] = [False]
+
+    async def _on_turn_complete(outcome: str, result_text: str) -> None:
+        """Fire the completion callback exactly once, best-effort."""
+        if _fired[0]:
+            return
+        _fired[0] = True
+
+        from kiro_crew.dashboard.completion_callback import post_completion_callback
+
+        cb_text = result_text
+        if cb_text:
+            cb_text, _ = redact_exfiltration_urls(cb_text)
+            cb_text, _ = redact_credentials(cb_text)
+        try:
+            await asyncio.to_thread(
+                post_completion_callback,
+                callback_url,
+                callback_token,
+                callback_context,
+                session_key,
+                outcome,
+                cb_text,
+            )
+        except Exception:
+            logger.exception(
+                "Inject completion callback failed: session=%s delivery_key=%s",
+                session_key,
+                qid,
+            )
+
+    target["_on_turn_complete"] = _on_turn_complete
 
 
 async def api_session_inject(request: web.Request) -> web.Response:
@@ -237,6 +298,36 @@ async def api_session_inject(request: web.Request) -> web.Response:
         raw_source_tag = "internal"
     source_tag = sanitize_string(raw_source_tag)[:_SOURCE_TAG_MAX_LEN]
 
+    # ── Optional completion-callback fields ──
+    callback_url = body.get("callbackUrl")
+    callback_token = body.get("callbackToken")
+    callback_context = body.get("callbackContext")
+    if callback_url is not None and not isinstance(callback_url, str):
+        return web.json_response(
+            {"error": "callbackUrl must be a string", "code": "callback_url_not_a_string"},
+            status=400,
+        )
+    if callback_token is not None and not isinstance(callback_token, str):
+        return web.json_response(
+            {"error": "callbackToken must be a string", "code": "callback_token_not_a_string"},
+            status=400,
+        )
+    if callback_context is not None and not isinstance(callback_context, str):
+        return web.json_response(
+            {"error": "callbackContext must be a string", "code": "callback_context_not_a_string"},
+            status=400,
+        )
+    if callback_url:
+        from kiro_crew.dashboard.completion_callback import validate_callback_url
+
+        _cb_err = validate_callback_url(callback_url)
+        if _cb_err is not None:
+            _code = "callback_url_not_loopback" if "loopback" in _cb_err else "callback_url_invalid"
+            return web.json_response(
+                {"error": _cb_err, "code": _code},
+                status=400,
+            )
+
     # ── Dedupe check (scoped by session_key) ──
     prior = _dedupe_check(session_key, delivery_key)
     if prior is not None:
@@ -320,6 +411,20 @@ async def api_session_inject(request: web.Request) -> web.Response:
         kind=EXTERNAL_INJECT_KIND,
         meta=inject_meta,
     )
+
+    # ── Attach turn-completion callback closure (process-local) ──
+    # The closure is a private field on the queue entry dict, plucked by
+    # _start_next_queued_turn when this entry drains. It fires exactly once
+    # after _run_chat completes/times out/errors, carrying the outcome and
+    # the assistant result text produced by THAT turn only.
+    #
+    # Process-local by design: gateway restart loses the closure, the bus
+    # entry remains unacked and redelivers. No callback secrets (URL, token)
+    # are persisted to transcript, session snapshot, log, or WS frame.
+    if callback_url:
+        _build_turn_complete_callback(
+            slot, qid, callback_url, callback_token, callback_context, session_key
+        )
 
     # Broadcast the queued message to WS so the dashboard shows it.
     state.broadcast_ws(

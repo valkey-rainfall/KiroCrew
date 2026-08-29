@@ -4148,9 +4148,7 @@ async def _start_next_queued_turn(state: DashboardState, slot: _ChatSlot) -> boo
     next_msg, _ = redact_credentials(next_msg)
     is_cron = next_msg.startswith(CRON_NOTIFY_PREFIX)
     is_subagent = next_msg.startswith(SUBAGENT_COMPLETION_PREFIXES)
-    is_external_inject = any(
-        item.get("kind") == EXTERNAL_INJECT_KIND for item in consumed
-    )
+    is_external_inject = any(item.get("kind") == EXTERNAL_INJECT_KIND for item in consumed)
     if not (is_cron or is_subagent or is_recovery or is_external_inject):
         slot._pending_synthesis = False
     match = CRON_NOTIFY_RE.match(next_msg) if is_cron else None
@@ -4321,6 +4319,16 @@ async def _start_next_queued_turn(state: DashboardState, slot: _ChatSlot) -> boo
         _run_kwargs["_on_consumed"] = _note_consumed
     if _irreversible_delivery_callbacks:
         _run_kwargs["_on_irreversibly_consumed"] = _note_irreversibly_consumed
+
+    # Turn-completion callback: plucked from the first consumed queue entry
+    # that carries one (session-inject attaches it for bus callback routing).
+    # At most one fires per turn — multiple consumed items are merged, and
+    # only the first callback wins (the dedupe contract prevents a second
+    # from being registered for the same delivery_key).
+    _turn_complete_cbs = [cb for item in consumed if callable(cb := item.get("_on_turn_complete"))]
+    if _turn_complete_cbs:
+        _run_kwargs["_on_turn_complete"] = _turn_complete_cbs[0]
+
     task = spawn_guarded_turn(
         state,
         slot,
@@ -4536,6 +4544,7 @@ async def _run_chat(
     regenerate_hint: str = "",
     _on_consumed: "Callable[[bool], None] | None" = None,
     _on_irreversibly_consumed: "Callable[[], Awaitable[None] | None] | None" = None,
+    _on_turn_complete: "Callable[[str, str], Awaitable[None]] | None" = None,
 ) -> None:
     """Stream LLM response into *slot*.  Survives browser disconnect."""
 
@@ -4637,6 +4646,8 @@ async def _run_chat(
         return injected
 
     assistant_text = ""
+    # Baseline message count for turn-completion callback result extraction.
+    _msg_baseline = len(slot.messages)
     # Initialized HERE (not with the other turn-state flags below) because
     # _steer_segment_cut declares it nonlocal — mypy requires the binding to
     # exist textually before the nested def. Semantics unchanged: nothing
@@ -4911,6 +4922,12 @@ async def _run_chat(
     # re-queue), every `except` arm, and a hard CancelledError — not just the
     # graceful-cancel and empty-re-queue paths that reach the success check.
     _turn_landed = False
+    # ── Completion-callback outcome tracking ──
+    # Captured on each exit path so the _on_turn_complete closure receives
+    # a low-cardinality outcome plus the assistant result text produced by
+    # THIS turn only.  Process-local; never persisted or broadcast.
+    _cb_outcome = "error"  # safe default — overwritten on every path
+    _cb_result_parts: list[str] = []  # flushed segments accumulated
     # Recoverable tool refusals (host-gate policy deny / read-only bash gate)
     # recorded during this turn as (redacted_title, reason). Each deny also gets
     # its reason steered in-band (see _refusal_notices); this ledger is what the
@@ -8788,6 +8805,7 @@ async def _run_chat(
             # index) reached the model, so the `finally` must NOT restore the
             # one-shot flag.
             _turn_landed = True
+            _cb_outcome = "completed"
             # Per-interaction telemetry (PlatformContext seam) — shared helper so
             # the payload shape and model reflection cannot drift across surfaces.
             record_interaction_event(client, session_key, "dashboard")
@@ -9018,6 +9036,7 @@ async def _run_chat(
         if not is_slash:
             await _deliver_cross_surface_reply(state, session_key, assistant_text)
     except asyncio.CancelledError:
+        _cb_outcome = "cancelled"
         if assistant_text:
             slot.purge_chunks()
             slot.append(
@@ -9912,6 +9931,22 @@ async def _run_chat(
         # runs stages as separate _run_chat calls, can mirror this same
         # "hold the queue for post-login resume" guard on its end-of-plan handoff.
         slot._last_turn_auth_required = _auth_required
+        # ── Fire turn-completion callback (best-effort, off-loop) ──
+        # Invoked exactly once after outcome/result are known and before
+        # lifecycle state is discarded. Failure never blocks the event
+        # loop or prevents queue tail-drain.
+        if _on_turn_complete is not None:
+            try:
+                # Extract this turn's assistant text from messages added
+                # since _msg_baseline.
+                _cb_result = "\n".join(
+                    m.get("content", "")
+                    for m in slot.messages[_msg_baseline:]
+                    if m.get("role") == "assistant"
+                )
+                await _on_turn_complete(_cb_outcome, _cb_result)
+            except Exception:
+                logger.debug("Turn-completion callback failed for slot %s", slot.key, exc_info=True)
         next_turn_started = False
         if slot._queue and not _auth_required:
             # No readiness gate before the next queued turn. Readiness is latched

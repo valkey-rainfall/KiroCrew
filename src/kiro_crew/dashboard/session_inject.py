@@ -101,13 +101,74 @@ def _dedupe_check(session_key: str, delivery_key: str) -> dict[str, Any] | None:
     return entry
 
 
-def _dedupe_record(session_key: str, delivery_key: str, status: str) -> None:
-    """Record a (session_key, delivery_key) -> status mapping."""
-    _dedupe_registry[(session_key, delivery_key)] = {
+def _dedupe_record(
+    session_key: str,
+    delivery_key: str,
+    status: str,
+    *,
+    outcome: str | None = None,
+    result_text: str | None = None,
+) -> None:
+    """Record a (session_key, delivery_key) -> status mapping.
+
+    When *outcome* and *result_text* are supplied the entry is considered
+    **terminal**: the turn completed and the redacted result is known.  A
+    redelivery that supplies fresh callbackUrl/token/context fields can
+    replay the callback without re-running the turn.
+
+    Only *outcome* (low cardinality) and a bounded *result_text* (never
+    URL, token, or context) are stored — no callback secrets.
+    """
+    entry: dict[str, Any] = {
         "status": status,
         "_mono": time.monotonic(),
     }
+    if outcome is not None:
+        entry["outcome"] = outcome
+    if result_text is not None:
+        # Bound the stored text — same limit as the callback payload.
+        from kiro_crew.dashboard.completion_callback import (
+            CALLBACK_RESULT_MAX_BYTES,
+            truncate_utf8,
+        )
+
+        entry["resultText"] = truncate_utf8(result_text, CALLBACK_RESULT_MAX_BYTES)
+    _dedupe_registry[(session_key, delivery_key)] = entry
     _dedupe_prune()
+
+
+def dedupe_record_terminal(
+    session_key: str,
+    delivery_key: str,
+    outcome: str,
+    result_text: str,
+) -> None:
+    """Record terminal completion for an already-registered delivery key.
+
+    Called by the turn-completion callback closure after the turn finishes.
+    Updates the existing dedupe entry in-place.  If the entry has already
+    been evicted, re-creates it with status ``"completed_replay"``.
+    """
+    key = (session_key, delivery_key)
+    entry = _dedupe_registry.get(key)
+    if entry is not None:
+        from kiro_crew.dashboard.completion_callback import (
+            CALLBACK_RESULT_MAX_BYTES,
+            truncate_utf8,
+        )
+
+        entry["outcome"] = outcome
+        entry["resultText"] = truncate_utf8(result_text, CALLBACK_RESULT_MAX_BYTES)
+        _dedupe_registry.move_to_end(key)
+    else:
+        # Entry evicted; re-create with terminal payload.
+        _dedupe_record(
+            session_key,
+            delivery_key,
+            "completed_replay",
+            outcome=outcome,
+            result_text=result_text,
+        )
 
 
 def reset_dedupe() -> None:
@@ -154,7 +215,13 @@ def _build_turn_complete_callback(
     _fired: list[bool] = [False]
 
     async def _on_turn_complete(outcome: str, result_text: str) -> None:
-        """Fire the completion callback exactly once, best-effort."""
+        """Fire the completion callback exactly once, best-effort.
+
+        Records the terminal completion in the dedupe registry BEFORE
+        attempting transport.  If transport fails, a redelivery that
+        supplies fresh callback fields can replay the result without
+        re-running the turn.
+        """
         if _fired[0]:
             return
         _fired[0] = True
@@ -165,6 +232,12 @@ def _build_turn_complete_callback(
         if cb_text:
             cb_text, _ = redact_exfiltration_urls(cb_text)
             cb_text, _ = redact_credentials(cb_text)
+
+        # Record terminal completion BEFORE transport attempt.
+        # On failure the bus entry remains pending; redelivery can
+        # replay from the stored terminal without re-running the turn.
+        dedupe_record_terminal(session_key, qid, outcome, cb_text)
+
         try:
             await asyncio.to_thread(
                 post_completion_callback,
@@ -331,6 +404,76 @@ async def api_session_inject(request: web.Request) -> web.Response:
     # ── Dedupe check (scoped by session_key) ──
     prior = _dedupe_check(session_key, delivery_key)
     if prior is not None:
+        prior_outcome = prior.get("outcome")
+        prior_result = prior.get("resultText")
+        has_terminal = prior_outcome is not None and prior_result is not None
+
+        # Redelivery with new callback fields after terminal completion:
+        # replay the stored result without re-running the turn.  The bus
+        # daemon retries after transport failure; the original callback
+        # closure is gone (process-local, fired once) but the terminal
+        # completion was recorded in the dedupe entry before transport.
+        if has_terminal and callback_url:
+            from kiro_crew.dashboard.completion_callback import validate_callback_url
+
+            _replay_err = validate_callback_url(callback_url)
+            if _replay_err is None:
+                _sel().log_api_access(
+                    caller="internal",
+                    operation="session_inject",
+                    outcome="duplicate_replay",
+                    source="internal",
+                    resources=f"session={session_key};delivery_key={delivery_key}",
+                )
+
+                async def _replay_callback() -> None:
+                    from kiro_crew.dashboard.completion_callback import (
+                        post_completion_callback,
+                    )
+
+                    try:
+                        await asyncio.to_thread(
+                            post_completion_callback,
+                            callback_url,
+                            callback_token,
+                            callback_context,
+                            session_key,
+                            prior_outcome,
+                            prior_result or "",
+                        )
+                    except Exception:
+                        logger.debug(
+                            "Replay callback failed: session=%s delivery_key=%s",
+                            session_key,
+                            delivery_key,
+                            exc_info=True,
+                        )
+
+                _replay_task = asyncio.ensure_future(_replay_callback())
+                state._background_tasks.add(_replay_task)
+
+                def _replay_done(t: "asyncio.Task") -> None:  # type: ignore[type-arg]
+                    state._background_tasks.discard(t)
+                    if not t.cancelled():
+                        exc = t.exception()
+                        if exc is not None:
+                            logger.debug("Replay callback task error: %s", exc)
+
+                _replay_task.add_done_callback(_replay_done)
+
+                return web.json_response(
+                    {
+                        "status": "duplicate",
+                        "session_key": session_key,
+                        "delivery_key": delivery_key,
+                        "original_status": prior["status"],
+                        "replay": True,
+                    },
+                    status=200,
+                )
+
+        # Non-terminal duplicate (still running/queued) or no new callback:
+        # return the original status without registering a second callback.
         _sel().log_api_access(
             caller="internal",
             operation="session_inject",

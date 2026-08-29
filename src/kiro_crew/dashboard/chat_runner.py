@@ -2685,6 +2685,7 @@ def _flush_segment(
     *,
     broadcast: bool = True,
     quiet_persist: bool = False,
+    turn_result_sink: list[str] | None = None,
 ) -> None:
     """Finalize current text block as a segment and persist it.
 
@@ -2696,6 +2697,11 @@ def _flush_segment(
     would render a DUPLICATE copy of the pre-steer text below the steer
     bubble. Normal end-of-segment flushes keep the broadcast — there the
     clients still hold a live streaming message for it to reconcile into.
+
+    ``turn_result_sink``, when not None, receives the *redacted* assistant
+    text produced by this flush.  The completion-callback uses this to
+    accumulate the result of exactly ONE turn without scanning ``slot.messages``
+    (which would violate isolation by including pre-existing or later rows).
     """
 
     # Remove trailing chunk messages (they belong to this segment).
@@ -2743,6 +2749,11 @@ def _flush_segment(
     # other tabs viewing the same slot receive the finalized text.
     # The active tab already has this content from streaming chunks;
     # the chat_segment event tells it to finalize streaming → assistant.
+    # Accumulate the redacted segment for the turn-completion callback
+    # BEFORE persisting to the slot so the sink captures exactly what this
+    # flush produced, independent of slot.messages state.
+    if turn_result_sink is not None and redacted:
+        turn_result_sink.append(redacted)
     slot.append("assistant", redacted, "msg msg-a", broadcast=not quiet_persist)
     last_msg: dict = slot.messages[-1]
     # If a regenerate is pending, attach the stashed variants to this fresh assistant message.
@@ -4646,8 +4657,6 @@ async def _run_chat(
         return injected
 
     assistant_text = ""
-    # Baseline message count for turn-completion callback result extraction.
-    _msg_baseline = len(slot.messages)
     # Initialized HERE (not with the other turn-state flags below) because
     # _steer_segment_cut declares it nonlocal — mypy requires the binding to
     # exist textually before the nested def. Semantics unchanged: nothing
@@ -4736,7 +4745,14 @@ async def _run_chat(
             # quiet_persist: the clients already hold this text in their
             # frozen (pre-steer) message; the append's chat_message broadcast
             # would render a duplicate copy below the steer bubble.
-            _flush_segment(state, slot, assistant_text, broadcast=False, quiet_persist=True)
+            _flush_segment(
+                state,
+                slot,
+                assistant_text,
+                broadcast=False,
+                quiet_persist=True,
+                turn_result_sink=_cb_result_parts,
+            )
             # The flushed segment IS visible output. Every other mid-turn site
             # that resets assistant_text (compaction, clear, agent switch,
             # /compact) sets this flag too; without it, a turn that streamed
@@ -6044,7 +6060,12 @@ async def _run_chat(
                 if in_tool_group:
                     _flush_text_stream()
                     if assistant_text:
-                        _flush_segment(state, slot, assistant_text)
+                        _flush_segment(
+                            state,
+                            slot,
+                            assistant_text,
+                            turn_result_sink=_cb_result_parts,
+                        )
                         assistant_text = ""
                     else:
                         # No accumulated text, but still tell frontend to
@@ -6124,7 +6145,13 @@ async def _run_chat(
                 # but keep the streaming message in place for correct tool ordering.
                 _flush_text_stream()
                 if not in_tool_group and assistant_text:
-                    _flush_segment(state, slot, assistant_text, broadcast=False)
+                    _flush_segment(
+                        state,
+                        slot,
+                        assistant_text,
+                        broadcast=False,
+                        turn_result_sink=_cb_result_parts,
+                    )
                     assistant_text = ""
                 in_tool_group = True
                 _turn_emitted = True  # tool side effect — transient retry now unsafe
@@ -6613,7 +6640,12 @@ async def _run_chat(
                 # permission flow so the frontend renders them in order.
                 _flush_text_stream()
                 if assistant_text:
-                    _flush_segment(state, slot, assistant_text)
+                    _flush_segment(
+                        state,
+                        slot,
+                        assistant_text,
+                        turn_result_sink=_cb_result_parts,
+                    )
                     assistant_text = ""
                 _pre_tool_hooks_fired = False
                 # Backend-subagent request whose SECURITY context is absent
@@ -8339,7 +8371,13 @@ async def _run_chat(
                         _extract_and_redact_plan_metadata(assistant_text)
                     )
             _flush_text_stream()
-            _flush_segment(state, slot, assistant_text, broadcast=False)
+            _flush_segment(
+                state,
+                slot,
+                assistant_text,
+                broadcast=False,
+                turn_result_sink=_cb_result_parts,
+            )
         elif _stop_reason == STOP_REASON_REFUSAL:
             # Model-side content refusal (kiro-cli passes Anthropic's `refusal`
             # stop reason through verbatim) with no accompanying text. This is
@@ -9931,22 +9969,35 @@ async def _run_chat(
         # runs stages as separate _run_chat calls, can mirror this same
         # "hold the queue for post-login resume" guard on its end-of-plan handoff.
         slot._last_turn_auth_required = _auth_required
-        # ── Fire turn-completion callback (best-effort, off-loop) ──
-        # Invoked exactly once after outcome/result are known and before
-        # lifecycle state is discarded. Failure never blocks the event
-        # loop or prevents queue tail-drain.
+        # ── Fire turn-completion callback (best-effort, background) ──
+        # Scheduled as a tracked background task so delivery cannot delay
+        # queue tail-drain.  The result text is assembled from segments
+        # accumulated at the authoritative _flush_segment seam, never by
+        # scanning slot.messages (which would violate isolation).
         if _on_turn_complete is not None:
-            try:
-                # Extract this turn's assistant text from messages added
-                # since _msg_baseline.
-                _cb_result = "\n".join(
-                    m.get("content", "")
-                    for m in slot.messages[_msg_baseline:]
-                    if m.get("role") == "assistant"
-                )
-                await _on_turn_complete(_cb_outcome, _cb_result)
-            except Exception:
-                logger.debug("Turn-completion callback failed for slot %s", slot.key, exc_info=True)
+            _cb_result = "\n".join(_cb_result_parts)
+
+            async def _fire_callback() -> None:
+                try:
+                    await _on_turn_complete(_cb_outcome, _cb_result)
+                except Exception:
+                    logger.debug(
+                        "Turn-completion callback failed for slot %s",
+                        slot.key,
+                        exc_info=True,
+                    )
+
+            _cb_task = asyncio.ensure_future(_fire_callback())
+            state._background_tasks.add(_cb_task)
+
+            def _cb_done(t: "asyncio.Task") -> None:  # type: ignore[type-arg]
+                state._background_tasks.discard(t)
+                if not t.cancelled():
+                    exc = t.exception()
+                    if exc is not None:
+                        logger.debug("Turn-completion callback task error: %s", exc)
+
+            _cb_task.add_done_callback(_cb_done)
         next_turn_started = False
         if slot._queue and not _auth_required:
             # No readiness gate before the next queued turn. Readiness is latched

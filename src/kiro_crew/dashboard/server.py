@@ -427,6 +427,11 @@ _STRICT_INTERNAL_API_PATHS = frozenset(
         "/api/session-control/close",
         "/api/session-control/send",
         "/api/session-control/read",
+        # Session injection — trusted internal callers inject messages into
+        # existing dashboard sessions. STRICT: no browser ever calls it; its
+        # only caller is a local bus daemon or internal orchestrator presenting
+        # X-Internal-Secret. See session_inject.py.
+        "/api/internal/session-inject",
     }
 )
 

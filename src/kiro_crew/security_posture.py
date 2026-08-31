@@ -239,6 +239,14 @@ _REDACTION_SINKS: tuple[tuple[str, str, str], ...] = (
         "boundary.",
     ),
     (
+        "Internal session injection",
+        "dashboard/session_inject.py",
+        "Text accepted from a strict-internal local caller before it enters an exact "
+        "dashboard session. The message is model input, persisted in the transcript, "
+        "and broadcast as a queue card, so credentials and exfiltration URLs are "
+        "redacted before the canonical queue owns it and before any of those boundaries.",
+    ),
+    (
         "Session control read",
         "dashboard/session_control.py",
         "Another session's transcript tail, served by "

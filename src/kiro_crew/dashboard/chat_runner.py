@@ -262,6 +262,7 @@ from kiro_crew.dashboard.chat_utils import (  # noqa: E402
     _PROMISE_ONLY_CONTINUE_MSG,
     _SYNTHETIC_RECOVERY_MSGS,
     CRON_NOTIFICATION_KIND,
+    EXTERNAL_INJECT_KIND,
     SUBAGENT_COMPLETION_KIND,
     SYNTHETIC_RECOVERY_KIND,
     TRANSIENT_RETRY_KIND,
@@ -2634,6 +2635,7 @@ def _flush_segment(
     *,
     broadcast: bool = True,
     quiet_persist: bool = False,
+    turn_result_sink: list[str] | None = None,
 ) -> None:
     """Finalize current text block as a segment and persist it.
 
@@ -2645,6 +2647,11 @@ def _flush_segment(
     would render a DUPLICATE copy of the pre-steer text below the steer
     bubble. Normal end-of-segment flushes keep the broadcast — there the
     clients still hold a live streaming message for it to reconcile into.
+
+    ``turn_result_sink``, when not None, receives the *redacted* assistant
+    text produced by this flush.  The completion-callback uses this to
+    accumulate the result of exactly ONE turn without scanning ``slot.messages``
+    (which would violate isolation by including pre-existing or later rows).
     """
 
     # Remove trailing chunk messages (they belong to this segment).
@@ -2692,6 +2699,11 @@ def _flush_segment(
     # other tabs viewing the same slot receive the finalized text.
     # The active tab already has this content from streaming chunks;
     # the chat_segment event tells it to finalize streaming → assistant.
+    # Accumulate the redacted segment for the turn-completion callback
+    # BEFORE persisting to the slot so the sink captures exactly what this
+    # flush produced, independent of slot.messages state.
+    if turn_result_sink is not None and redacted:
+        turn_result_sink.append(redacted)
     slot.append("assistant", redacted, "msg msg-a", broadcast=not quiet_persist)
     last_msg: dict = slot.messages[-1]
     # If a regenerate is pending, attach the stashed variants to this fresh assistant message.
@@ -4208,7 +4220,8 @@ async def _start_next_queued_turn(state: DashboardState, slot: _ChatSlot) -> boo
     next_msg, _ = redact_credentials(next_msg)
     is_cron = next_msg.startswith(CRON_NOTIFY_PREFIX)
     is_subagent = next_msg.startswith(SUBAGENT_COMPLETION_PREFIXES)
-    if not (is_cron or is_subagent or is_recovery):
+    is_external_inject = any(item.get("kind") == EXTERNAL_INJECT_KIND for item in consumed)
+    if not (is_cron or is_subagent or is_recovery or is_external_inject):
         slot._pending_synthesis = False
     match = CRON_NOTIFY_RE.match(next_msg) if is_cron else None
     cron_label = match.group(1) if match else "cron"
@@ -4216,7 +4229,7 @@ async def _start_next_queued_turn(state: DashboardState, slot: _ChatSlot) -> boo
     cron_label, _ = redact_credentials(cron_label)
     if is_subagent:
         row_role = "subagent"
-    elif is_cron or is_recovery:
+    elif is_cron or is_recovery or is_external_inject:
         row_role = "inject"
     else:
         row_role = "user"
@@ -4224,7 +4237,7 @@ async def _start_next_queued_turn(state: DashboardState, slot: _ChatSlot) -> boo
         # A cron row's `cls` slot carries a JSON payload, not a CSS class name:
         # `cronLabel` is structured data the frontend reads off the row.
         row_cls = json.dumps({"cronLabel": cron_label})
-    elif is_recovery:
+    elif is_recovery or is_external_inject:
         row_cls = "msg msg-inject"
     else:
         row_cls = "msg msg-u"
@@ -4256,7 +4269,8 @@ async def _start_next_queued_turn(state: DashboardState, slot: _ChatSlot) -> boo
     _revalidated_ids = [
         item["id"]
         for item in consumed
-        if item.get("kind") not in (CRON_NOTIFICATION_KIND, SUBAGENT_COMPLETION_KIND)
+        if item.get("kind")
+        not in (CRON_NOTIFICATION_KIND, SUBAGENT_COMPLETION_KIND, EXTERNAL_INJECT_KIND)
     ]
     if _revalidated_ids:
         audit_queued_allow(slot, _revalidated_ids)
@@ -4304,6 +4318,8 @@ async def _start_next_queued_turn(state: DashboardState, slot: _ChatSlot) -> boo
     if row_role == "inject":
         if is_cron:
             _inject_kind = "cron"
+        elif is_external_inject:
+            _inject_kind = "external"
         elif synthetic_payload:
             _inject_kind = "recovery"
         else:
@@ -4311,6 +4327,8 @@ async def _start_next_queued_turn(state: DashboardState, slot: _ChatSlot) -> boo
         _inject_meta: dict = {"injectKind": _inject_kind}
         if is_cron:
             _inject_meta["cronLabel"] = cron_label
+        # Carry through the external inject's durable provenance so the row
+        # persists source_tag and delivery_key from the queue entry meta.
         _drained_meta.update(_inject_meta)
     slot.append(
         row_role,
@@ -4373,6 +4391,16 @@ async def _start_next_queued_turn(state: DashboardState, slot: _ChatSlot) -> boo
         _run_kwargs["_on_consumed"] = _note_consumed
     if _irreversible_delivery_callbacks:
         _run_kwargs["_on_irreversibly_consumed"] = _note_irreversibly_consumed
+
+    # Turn-completion callback: plucked from the first consumed queue entry
+    # that carries one (session-inject attaches it for bus callback routing).
+    # At most one fires per turn — multiple consumed items are merged, and
+    # only the first callback wins (the dedupe contract prevents a second
+    # from being registered for the same delivery_key).
+    _turn_complete_cbs = [cb for item in consumed if callable(cb := item.get("_on_turn_complete"))]
+    if _turn_complete_cbs:
+        _run_kwargs["_on_turn_complete"] = _turn_complete_cbs[0]
+
     task = spawn_guarded_turn(
         state,
         slot,
@@ -4595,6 +4623,7 @@ async def _run_chat(
     regenerate_hint: str = "",
     _on_consumed: "Callable[[bool], None] | None" = None,
     _on_irreversibly_consumed: "Callable[[], Awaitable[None] | None] | None" = None,
+    _on_turn_complete: "Callable[[str, str], Awaitable[None]] | None" = None,
 ) -> None:
     """Stream LLM response into *slot*.  Survives browser disconnect."""
 
@@ -4784,7 +4813,14 @@ async def _run_chat(
             # quiet_persist: the clients already hold this text in their
             # frozen (pre-steer) message; the append's chat_message broadcast
             # would render a duplicate copy below the steer bubble.
-            _flush_segment(state, slot, assistant_text, broadcast=False, quiet_persist=True)
+            _flush_segment(
+                state,
+                slot,
+                assistant_text,
+                broadcast=False,
+                quiet_persist=True,
+                turn_result_sink=_cb_result_parts,
+            )
             # The flushed segment IS visible output. Every other mid-turn site
             # that resets assistant_text (compaction, clear, agent switch,
             # /compact) sets this flag too; without it, a turn that streamed
@@ -4970,6 +5006,12 @@ async def _run_chat(
     # re-queue), every `except` arm, and a hard CancelledError — not just the
     # graceful-cancel and empty-re-queue paths that reach the success check.
     _turn_landed = False
+    # ── Completion-callback outcome tracking ──
+    # Captured on each exit path so the _on_turn_complete closure receives
+    # a low-cardinality outcome plus the assistant result text produced by
+    # THIS turn only.  Process-local; never persisted or broadcast.
+    _cb_outcome = "error"  # safe default — overwritten on every path
+    _cb_result_parts: list[str] = []  # flushed segments accumulated
     # Recoverable tool refusals (host-gate policy deny / read-only bash gate)
     # recorded during this turn as (redacted_title, reason). Each deny also gets
     # its reason steered in-band (see _refusal_notices); this ledger is what the
@@ -6086,7 +6128,12 @@ async def _run_chat(
                 if in_tool_group:
                     _flush_text_stream()
                     if assistant_text:
-                        _flush_segment(state, slot, assistant_text)
+                        _flush_segment(
+                            state,
+                            slot,
+                            assistant_text,
+                            turn_result_sink=_cb_result_parts,
+                        )
                         assistant_text = ""
                     else:
                         # No accumulated text, but still tell frontend to
@@ -6166,7 +6213,13 @@ async def _run_chat(
                 # but keep the streaming message in place for correct tool ordering.
                 _flush_text_stream()
                 if not in_tool_group and assistant_text:
-                    _flush_segment(state, slot, assistant_text, broadcast=False)
+                    _flush_segment(
+                        state,
+                        slot,
+                        assistant_text,
+                        broadcast=False,
+                        turn_result_sink=_cb_result_parts,
+                    )
                     assistant_text = ""
                 in_tool_group = True
                 _turn_emitted = True  # tool side effect — transient retry now unsafe
@@ -6655,7 +6708,12 @@ async def _run_chat(
                 # permission flow so the frontend renders them in order.
                 _flush_text_stream()
                 if assistant_text:
-                    _flush_segment(state, slot, assistant_text)
+                    _flush_segment(
+                        state,
+                        slot,
+                        assistant_text,
+                        turn_result_sink=_cb_result_parts,
+                    )
                     assistant_text = ""
                 _pre_tool_hooks_fired = False
                 # Backend-subagent request whose SECURITY context is absent
@@ -8411,7 +8469,13 @@ async def _run_chat(
                         _extract_and_redact_plan_metadata(assistant_text)
                     )
             _flush_text_stream()
-            _flush_segment(state, slot, assistant_text, broadcast=False)
+            _flush_segment(
+                state,
+                slot,
+                assistant_text,
+                broadcast=False,
+                turn_result_sink=_cb_result_parts,
+            )
         elif _stop_reason == STOP_REASON_REFUSAL:
             # Model-side content refusal (kiro-cli passes Anthropic's `refusal`
             # stop reason through verbatim) with no accompanying text. This is
@@ -8877,6 +8941,7 @@ async def _run_chat(
             # index) reached the model, so the `finally` must NOT restore the
             # one-shot flag.
             _turn_landed = True
+            _cb_outcome = "completed"
             # Per-interaction telemetry (PlatformContext seam) — shared helper so
             # the payload shape and model reflection cannot drift across surfaces.
             record_interaction_event(client, session_key, "dashboard")
@@ -9107,6 +9172,7 @@ async def _run_chat(
         if not is_slash:
             await _deliver_cross_surface_reply(state, session_key, assistant_text)
     except asyncio.CancelledError:
+        _cb_outcome = "cancelled"
         if assistant_text:
             slot.purge_chunks()
             slot.append(
@@ -10005,6 +10071,35 @@ async def _run_chat(
         # runs stages as separate _run_chat calls, can mirror this same
         # "hold the queue for post-login resume" guard on its end-of-plan handoff.
         slot._last_turn_auth_required = _auth_required
+        # ── Fire turn-completion callback (best-effort, background) ──
+        # Scheduled as a tracked background task so delivery cannot delay
+        # queue tail-drain.  The result text is assembled from segments
+        # accumulated at the authoritative _flush_segment seam, never by
+        # scanning slot.messages (which would violate isolation).
+        if _on_turn_complete is not None:
+            _cb_result = "\n".join(_cb_result_parts)
+
+            async def _fire_callback() -> None:
+                try:
+                    await _on_turn_complete(_cb_outcome, _cb_result)
+                except Exception:
+                    logger.debug(
+                        "Turn-completion callback failed for slot %s",
+                        slot.key,
+                        exc_info=True,
+                    )
+
+            _cb_task = asyncio.ensure_future(_fire_callback())
+            state._background_tasks.add(_cb_task)
+
+            def _cb_done(t: "asyncio.Task") -> None:  # type: ignore[type-arg]
+                state._background_tasks.discard(t)
+                if not t.cancelled():
+                    exc = t.exception()
+                    if exc is not None:
+                        logger.debug("Turn-completion callback task error: %s", exc)
+
+            _cb_task.add_done_callback(_cb_done)
         next_turn_started = False
         if slot._queue and not _auth_required:
             # No readiness gate before the next queued turn. Readiness is latched
